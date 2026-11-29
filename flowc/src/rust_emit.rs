@@ -150,6 +150,184 @@ fn __b64_decode(s: &str) -> Vec<i64> {
     out
 }
 fn __to_bytes(s: &str) -> Vec<i64> { s.bytes().map(|x| x as i64).collect() }
+// ---- 动态值(宿主异构 Map/数组语义跟随; W54-b) ----
+#[derive(Clone, PartialEq, Debug)]
+enum __Val { I(i64), F(f64), B(bool), S(String), V(Vec<__Val>), M(__Map<__Val>), N }
+impl From<i64> for __Val { fn from(v: i64) -> Self { __Val::I(v) } }
+impl From<f64> for __Val { fn from(v: f64) -> Self { __Val::F(v) } }
+impl From<bool> for __Val { fn from(v: bool) -> Self { __Val::B(v) } }
+impl From<String> for __Val { fn from(v: String) -> Self { __Val::S(v) } }
+impl From<&str> for __Val { fn from(v: &str) -> Self { __Val::S(v.to_string()) } }
+impl From<__Map<__Val>> for __Val { fn from(v: __Map<__Val>) -> Self { __Val::M(v) } }
+impl<T: Into<__Val>> From<Vec<T>> for __Val { fn from(v: Vec<T>) -> Self { __Val::V(v.into_iter().map(|x| x.into()).collect()) } }
+impl __Disp for __Val {
+    fn __disp(&self) -> String {
+        match self {
+            __Val::I(i) => i.to_string(),
+            __Val::F(f) => { let s2 = format!("{}", f); if s2.contains('.') || s2.contains('e') || s2.contains('E') { s2 } else { format!("{}.0", s2) } }
+            __Val::B(b) => b.to_string(),
+            __Val::S(s2) => s2.clone(),
+            __Val::V(items) => format!("[{}]", items.iter().map(|v| v.__disp()).collect::<Vec<_>>().join(", ")),
+            __Val::M(m) => format!("{{ {} }}", (0..m.keys.len()).map(|i| format!("{}: {}", m.keys[i], m.vals[i].__disp())).collect::<Vec<_>>().join(", ")),
+            __Val::N => "None".to_string(),
+        }
+    }
+}
+fn __json_str_escape(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+fn __json_encode_val_ref(v: &__Val) -> String {
+    match v {
+        __Val::I(i) => i.to_string(),
+        __Val::F(f) => { if *f == f.trunc() && f.abs() < 1e15 { format!("{}", *f as i64) } else { format!("{}", f) } }
+        __Val::B(b) => if *b { "true".to_string() } else { "false".to_string() },
+        __Val::S(s2) => { let mut o = String::new(); __json_str_escape(s2, &mut o); o }
+        __Val::N => "null".to_string(),
+        __Val::V(items) => format!("[{}]", items.iter().map(__json_encode_val_ref).collect::<Vec<_>>().join(",")),
+        __Val::M(m) => {
+            let mut o = String::from("{");
+            let parts: Vec<String> = (0..m.keys.len()).map(|i| { let mut k2 = String::new(); __json_str_escape(&m.keys[i], &mut k2); format!("{}:{}", k2, __json_encode_val_ref(&m.vals[i])) }).collect();
+            o.push_str(&parts.join(","));
+            o.push('}');
+            o
+        }
+    }
+}
+fn __json_encode_val(v: &__Val) -> String { __json_encode_val_ref(v) }
+fn __json_decode(s: &str) -> __Val {
+    match __json_decode_val(s) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("json_decode 错误: {}", e); std::process::exit(101); }
+    }
+}
+struct __Jp { cs: Vec<char>, i: usize }
+impl __Jp {
+    fn skip_ws(&mut self) { while self.i < self.cs.len() && self.cs[self.i].is_whitespace() { self.i += 1; } }
+    fn peek(&self) -> Option<char> { self.cs.get(self.i).copied() }
+    fn expect(&mut self, kw: &str) -> Result<(), String> {
+        for ch in kw.chars() {
+            if self.peek() != Some(ch) { return Err(format!("json_decode: 期望 {}", kw)); }
+            self.i += 1;
+        }
+        Ok(())
+    }
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some('"') { return Err("json_decode: 期望字符串".to_string()); }
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                None => return Err("json_decode: 字符串未闭合".to_string()),
+                Some('"') => { self.i += 1; return Ok(out); }
+                Some('\\') => {
+                    self.i += 1;
+                    match self.peek() {
+                        Some('"') => { out.push('"'); self.i += 1; }
+                        Some('\\') => { out.push('\\'); self.i += 1; }
+                        Some('/') => { out.push('/'); self.i += 1; }
+                        Some('n') => { out.push('\n'); self.i += 1; }
+                        Some('r') => { out.push('\r'); self.i += 1; }
+                        Some('t') => { out.push('\t'); self.i += 1; }
+                        Some('b') => { out.push('\u{08}'); self.i += 1; }
+                        Some('f') => { out.push('\u{0c}'); self.i += 1; }
+                        Some('u') => {
+                            self.i += 1;
+                            let hex: String = self.cs[self.i..self.i + 4].iter().collect();
+                            self.i += 4;
+                            let cp = u32::from_str_radix(&hex, 16).map_err(|_| "json_decode: 非法 \\u".to_string())?;
+                            out.push(char::from_u32(cp).unwrap_or('?'));
+                        }
+                        _ => return Err("json_decode: 非法转义".to_string()),
+                    }
+                }
+                Some(c) => { out.push(c); self.i += 1; }
+            }
+        }
+    }
+    fn parse_number(&mut self) -> Result<__Val, String> {
+        let start = self.i;
+        let mut is_float = false;
+        if self.peek() == Some('-') { self.i += 1; }
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() { self.i += 1; }
+            else if c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' { is_float = true; self.i += 1; }
+            else { break; }
+        }
+        let text: String = self.cs[start..self.i].iter().collect();
+        if text.is_empty() || text == "-" { return Err("json_decode: 非法数字".to_string()); }
+        if is_float { text.parse::<f64>().map(__Val::F).map_err(|_| "json_decode: 非法浮点数".to_string()) }
+        else { text.parse::<i64>().map(__Val::I).map_err(|_| "json_decode: 整数溢出".to_string()) }
+    }
+    fn parse_value(&mut self) -> Result<__Val, String> {
+        self.skip_ws();
+        match self.peek() {
+            None => Err("json_decode: 输入为空".to_string()),
+            Some('n') => { self.expect("null")?; Ok(__Val::N) }
+            Some('t') => { self.expect("true")?; Ok(__Val::B(true)) }
+            Some('f') => { self.expect("false")?; Ok(__Val::B(false)) }
+            Some('"') => Ok(__Val::S(self.parse_string()?)),
+            Some('[') => {
+                self.i += 1;
+                let mut items: Vec<__Val> = Vec::new();
+                self.skip_ws();
+                if self.peek() == Some(']') { self.i += 1; return Ok(__Val::V(items)); }
+                loop {
+                    items.push(self.parse_value()?);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(',') => { self.i += 1; }
+                        Some(']') => { self.i += 1; return Ok(__Val::V(items)); }
+                        _ => return Err("json_decode: 期望 , 或 ]".to_string()),
+                    }
+                }
+            }
+            Some('{') => {
+                self.i += 1;
+                let mut m: __Map<__Val> = __Map::new();
+                self.skip_ws();
+                if self.peek() == Some('}') { self.i += 1; return Ok(__Val::M(m)); }
+                loop {
+                    self.skip_ws();
+                    let k = self.parse_string()?;
+                    self.skip_ws();
+                    if self.peek() != Some(':') { return Err("json_decode: 期望 :".to_string()); }
+                    self.i += 1;
+                    let v = self.parse_value()?;
+                    m.insert(k, v);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(',') => { self.i += 1; }
+                        Some('}') => { self.i += 1; return Ok(__Val::M(m)); }
+                        _ => return Err("json_decode: 期望 , 或 }".to_string()),
+                    }
+                }
+            }
+            _ => self.parse_number(),
+        }
+    }
+}
+fn __json_decode_val(s: &str) -> Result<__Val, String> {
+    let mut p = __Jp { cs: s.chars().collect(), i: 0 };
+    p.skip_ws();
+    let v = p.parse_value()?;
+    p.skip_ws();
+    if p.i < p.cs.len() { return Err(format!("json_decode: 第 {} 字符后有残留", p.i)); }
+    Ok(v)
+}
 impl<V: Clone> Default for __Map<V> {
     fn default() -> Self { __Map::new() }
 }
@@ -330,6 +508,8 @@ struct Emitter {
     global_defs: Vec<crate::ast::GlobalStateDef>,
     /// 模式解构临时绑定计数
     tmp_n: usize,
+    /// 异构 Map(W54-b): 检测到混装的未注解 Map 变量名 -> 发射为 __Map<__Val>
+    dyn_maps: Vec<String>,
     loop_depth: usize,
     vars: Vec<(String, RTy)>,
     cur_ret: RTy,
@@ -348,6 +528,7 @@ impl Emitter {
             globals: StdMap::new(),
             global_defs: Vec::new(),
             tmp_n: 0,
+            dyn_maps: Vec::new(),
             loop_depth: 0,
             vars: Vec::new(),
             cur_ret: RTy::Unit,
@@ -492,6 +673,10 @@ impl Emitter {
     }
 
     fn var_ty(&self, name: &str) -> RTy {
+        // 异构 Map 覆盖优先(扫描检测到的混装; Let 的 concrete 化注册会被它纠正)
+        if self.dyn_maps.iter().any(|n| n == name) {
+            return RTy::Map(Box::new(RTy::Named("__Val".into())));
+        }
         for (n, t) in self.vars.iter().rev() {
             if n == name {
                 return t.clone();
@@ -526,6 +711,10 @@ impl Emitter {
     }
 
     // 裸标识符发射: cli_args 全局注入 + 零载荷变体作值
+    fn is_dyn_val(t: &RTy) -> bool {
+        matches!(t, RTy::Named(n) if n == "__Val")
+    }
+
     fn ident_emit(&self, name: &str) -> String {
         if name == "cli_args" { return "__cli_args()".into(); }
         // @global: 经互斥守卫解引用位(读/写/方法变异/字段统一形态)
@@ -698,6 +887,25 @@ impl Emitter {
         self.cur_is_main = f.sig.name == "main";
         self.cur_ret = f.sig.ret.as_ref().map(|t| self.ty_of(t)).unwrap_or(RTy::Unit);
         self.vars.clear();
+        // W54-b: Map 值类型冲突预扫(混装未注解 Map -> __Map<__Val>)
+        self.dyn_maps.clear();
+        {
+            let mut sets: Vec<(String, RTy)> = Vec::new();
+            self.scan_map_sets_expr(&Expr::Block(Box::new(f.body.clone())), &mut sets);
+            let mut per: Vec<(String, Vec<RTy>)> = Vec::new();
+            for (n, t) in sets {
+                if matches!(t, RTy::Unknown) { continue; }
+                match per.iter_mut().find(|(n2, _)| n2 == &n) {
+                    Some((_, ts)) => ts.push(t),
+                    None => per.push((n, vec![t])),
+                }
+            }
+            for (n, ts) in per {
+                let mut uniq: Vec<String> = Vec::new();
+                for t in &ts { let d2 = t.rust_str(); if !uniq.contains(&d2) { uniq.push(d2); } }
+                if uniq.len() >= 2 && !self.dyn_maps.contains(&n) { self.dyn_maps.push(n); }
+            }
+        }
         // W54-e: 被当函数调用的形参 -> Box<dyn Fn>(宿主: 形参注解可为谎言)
         let pnames: Vec<String> = f.sig.params.iter().map(|p| p.name.clone()).collect();
         let mut calls: Vec<(String, Vec<Expr>)> = Vec::new();
@@ -885,7 +1093,11 @@ impl Emitter {
                         // 仅当容器内层有 Unknown(如 Result<_, String>)时注解,其余交给 rustc 推断
                         // 仅 Opt/Res 构造初始化需要注解(Ok/Err/None 的载荷类型无约束点);
                         // 其余容器推断交给 rustc 从使用点推断(注解反而可能与之冲突)
-                        if (matches!(it0, RTy::Opt(_)) || matches!(it0, RTy::Res(_, _))) && Emitter::has_inner_unknown(&it0) {
+                        // 异构 Map(dyn): 强制注解 __Map<__Val>(new() 的 V 无约束点)
+                        let is_dyn_map = self.dyn_maps.iter().any(|n| *n == name);
+                        if is_dyn_map {
+                            format!("{} {}: __Map<__Val> = {};", kw, name, rhs)
+                        } else if (matches!(it0, RTy::Opt(_)) || matches!(it0, RTy::Res(_, _))) && Emitter::has_inner_unknown(&it0) {
                             format!("{} {}: {} = {};", kw, name, it.rust_str(), rhs)
                         } else if matches!(ann, RTy::Unknown) {
                             format!("{} {} = {};", kw, name, rhs)
@@ -1048,9 +1260,20 @@ impl Emitter {
                 self.var_ty(name)
             }
             Expr::Path(p) => self.var_ty(&p.segments.join("::")),
-            Expr::Array(items) => RTy::Vec(Box::new(
-                items.first().map(|x| self.infer(x)).unwrap_or(RTy::Unknown),
-            )),
+            Expr::Array(items) => {
+                // 异构数组推断: 混装具体类型 -> Vec<__Val>
+                let mut uniq: Vec<RTy> = Vec::new();
+                for x in items {
+                    let t = self.infer(x);
+                    if !matches!(t, RTy::Unknown) && !uniq.iter().any(|u| u.rust_str() == t.rust_str()) {
+                        uniq.push(t);
+                    }
+                }
+                if uniq.len() >= 2 {
+                    return RTy::Vec(Box::new(RTy::Named("__Val".into())));
+                }
+                RTy::Vec(Box::new(items.first().map(|x| self.infer(x)).unwrap_or(RTy::Unknown)))
+            }
             Expr::StructLit { name, .. } => RTy::Named(name.segments.join("::")),
             Expr::Unary { op: UnOp::Neg, expr } => {
                 let t = self.infer(expr);
@@ -1147,7 +1370,8 @@ impl Emitter {
                 if let Some(n) = &name {
                     if n == "read_file" || n == "input" { return RTy::Str; }
                     if n == "read_bytes" || n == "base64_decode" || n == "to_bytes" { return RTy::Vec(Box::new(RTy::I64)); }
-                    if n == "base64_encode" { return RTy::Str; }
+                    if n == "base64_encode" || n == "json_encode" { return RTy::Str; }
+                    if n == "json_decode" { return RTy::Named("__Val".into()); }
                     if n == "write_file" || n == "append_file" || n == "write_bytes" || n == "file_exists" { return RTy::Bool; }
                     if n == "read_line" { return RTy::Str; }
                     if n == "now" || n == "now_ms" { return RTy::I64; }
@@ -1291,6 +1515,30 @@ impl Emitter {
             Expr::Array(items) => {
                 if items.is_empty() {
                     return "Vec::new()".into();
+                }
+                // 异构数组(混装具体类型) -> Vec<__Val> 元素逐个 into(W54-b)
+                let tys: Vec<RTy> = items.iter().map(|x| self.infer(x)).collect();
+                let mut uniq: Vec<String> = Vec::new();
+                for t in &tys {
+                    if !matches!(t, RTy::Unknown) {
+                        let d2 = t.rust_str();
+                        if !uniq.contains(&d2) { uniq.push(d2); }
+                    }
+                }
+                if uniq.len() >= 2 {
+                    // 显式构造(元素 .into() 的目标在 vec![..] 内不可推断)
+                    let parts: Vec<String> = items.iter().map(|x| {
+                        let es = self.expr(x);
+                        match self.infer(x) {
+                            RTy::I64 => format!("__Val::I({})", es),
+                            RTy::F64 => format!("__Val::F({})", es),
+                            RTy::Bool => format!("__Val::B({})", es),
+                            RTy::Str => format!("__Val::S({})", es),
+                            RTy::Named(n) if n == "__Val" => es,
+                            _ => format!("{}.into()", es),
+                        }
+                    }).collect();
+                    return format!("vec![{}]", parts.join(", "));
                 }
                 let parts: Vec<String> = items.iter().map(|x| self.expr(x)).collect();
                 format!("vec![{}]", parts.join(", "))
@@ -1571,6 +1819,14 @@ impl Emitter {
                         let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__to_bytes(&{})", a0);
                     }
+                    "json_encode" => {
+                        let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__json_encode_val(&({}).into())", a0);
+                    }
+                    "json_decode" => {
+                        let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__json_decode(&{})", a0);
+                    }
                     "bytes_to_string" => {
                         let b = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__bytes_to_string(&{})", b);
@@ -1638,6 +1894,67 @@ impl Emitter {
             })
             .collect();
         format!("{}({})", callee_s, as_.join(", "))
+    }
+
+    // W54-b: Map.set 值类型冲突扫描 — 同一未注解 Map 混装 >=2 种具体类型 -> __Map<__Val>
+    fn scan_map_sets_expr(&mut self, e: &Expr, out: &mut Vec<(String, RTy)>) {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Field { base, field, .. } = &**callee {
+                    if field == "set" && args.len() == 2 {
+                        // 无条件收集(扫描时 Let 尚未入变量表, 不能靠 infer 判 Map);
+                        // 混装检测按名字聚合, 非容器名的 set 站点不存在于语料
+                        if let Expr::Ident { name, .. } = &**base {
+                            out.push((name.clone(), self.infer(&args[1].expr)));
+                        }
+                    }
+                    self.scan_map_sets_expr(base, out);
+                }
+                for a in args { self.scan_map_sets_expr(&a.expr, out); }
+            }
+            Expr::Array(items) => for x in items { self.scan_map_sets_expr(x, out); },
+            Expr::Unary { expr, .. } => self.scan_map_sets_expr(expr, out),
+            Expr::Binary { lhs, rhs, .. } => { self.scan_map_sets_expr(lhs, out); self.scan_map_sets_expr(rhs, out); }
+            Expr::Assign { target, value, .. } => { self.scan_map_sets_expr(target, out); self.scan_map_sets_expr(value, out); }
+            Expr::Index { base, index } => { self.scan_map_sets_expr(base, out); self.scan_map_sets_expr(index, out); }
+            Expr::Field { base, .. } => self.scan_map_sets_expr(base, out),
+            Expr::Try(x) => self.scan_map_sets_expr(x, out),
+            Expr::Paren(x) => self.scan_map_sets_expr(x, out),
+            Expr::Block(b) => self.scan_map_sets_block(b, out),
+            Expr::If(i) => {
+                self.scan_map_sets_expr(&i.cond, out);
+                self.scan_map_sets_block(&i.then_branch, out);
+                if let Some(el) = &i.else_branch { self.scan_map_sets_expr(el, out); }
+            }
+            Expr::Match { scrutinee, arms, .. } => {
+                self.scan_map_sets_expr(scrutinee, out);
+                for arm in arms { self.scan_map_sets_expr(&arm.value, out); }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_map_sets_block(&mut self, b: &Block, out: &mut Vec<(String, RTy)>) {
+        for st in &b.stmts { self.scan_map_sets_stmt(st, out); }
+        if let Some(t) = &b.tail { self.scan_map_sets_expr(t, out); }
+    }
+
+    fn scan_map_sets_stmt(&mut self, st: &Stmt, out: &mut Vec<(String, RTy)>) {
+        match st {
+            Stmt::Let(l) => if let Some(e) = &l.init { self.scan_map_sets_expr(e, out); },
+            Stmt::Expr(e) => self.scan_map_sets_expr(e, out),
+            Stmt::Return(Some(e)) => self.scan_map_sets_expr(e, out),
+            Stmt::If(i) => {
+                self.scan_map_sets_expr(&i.cond, out);
+                self.scan_map_sets_block(&i.then_branch, out);
+                if let Some(el) = &i.else_branch { self.scan_map_sets_expr(el, out); }
+            }
+            Stmt::While { cond, body, .. } => { self.scan_map_sets_expr(cond, out); self.scan_map_sets_block(body, out); }
+            Stmt::For { iter, body, .. } => { self.scan_map_sets_expr(iter, out); self.scan_map_sets_block(body, out); }
+            Stmt::TryCatch(t) => { self.scan_map_sets_block(&t.try_block, out); self.scan_map_sets_block(&t.catch_block, out); }
+            Stmt::Block(b) => self.scan_map_sets_block(b, out),
+            _ => {}
+        }
     }
 
     // 主函数显式返回检测(宿主 CLI: main 有非 Unit 返回值才打印; 裸 return 不算)
@@ -1841,7 +2158,8 @@ impl Emitter {
             (RTy::Map(_), "set") => {
                 let k = a0.unwrap_or_default();
                 let v = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
-                format!("{}.insert({}.clone(), ({}).clone())", bs, k, v)
+                let vconv = match &bt { RTy::Map(e2) if Self::is_dyn_val(e2) => format!("({}).into()", v), _ => format!("({}).clone()", v) };
+                format!("{}.insert({}.clone(), {})", bs, k, vconv)
             }
             (RTy::Map(_), "get") => format!("{}.get(&{}).cloned()", bs, a0.unwrap_or_default()),
             (RTy::Map(_), "contains") => format!("{}.contains(&{})", bs, a0.unwrap_or_default()),
