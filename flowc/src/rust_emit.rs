@@ -961,12 +961,8 @@ impl Emitter {
                 out.push_str(";\n");
             }
             out.push_str("}\n\n");
-            // 宿主 CLI: 仅当 main 有显式非 Unit 返回才打印(裸落空 = Unit 不打印)
-            if self.body_has_nontrivial_return(&f.body) {
-                out.push_str("fn main() {\n    println!(\"{}\", __aine_main().__disp());\n}\n\n");
-            } else {
-                out.push_str("fn main() {\n    __aine_main();\n}\n\n");
-            }
+            // 宿主 CLI(SD-13 后): 非 Unit 返回值恒打印(落空也返回缺省值)
+            out.push_str("fn main() {\n    println!(\"{}\", __aine_main().__disp());\n}\n\n");
             return out;
         }
         let mut out = format!("fn {}({}){} {{\n", name, params.join(", "), ret);

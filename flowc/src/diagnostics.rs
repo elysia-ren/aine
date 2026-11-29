@@ -149,6 +149,10 @@ pub mod codes {
     pub const METHOD_ARG_COUNT: &str = "T3012";
     pub const METHOD_ARG_TYPE: &str = "T3013";
     pub const MATCH_NON_EXHAUSTIVE: &str = "T3014";
+    /// SD-13: 标量返回型落空(缺省返回提醒)
+    pub const FALL_THROUGH_DEFAULT: &str = "T3015";
+    /// SD-14: 注解容器混装(Map/Vec 插值与注解不符)
+    pub const CONTAINER_VALUE_TYPE: &str = "T3016";
 }
 
 /// Render a diagnostic into a rustc-style text block for the CLI.

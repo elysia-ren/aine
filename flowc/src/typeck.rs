@@ -412,8 +412,56 @@ impl<'a> TypeChecker<'a> {
         let saved_ret = self.cur_ret.take();
         self.cur_ret = declared.clone();
         self.check_block_inner(&f.body, true);
+        // SD-13 省略即缺省: 非Unit返回型落空合法(返回缺省值); 标量落空给警告(防静默 0/"")
+        if let Some(ret) = &declared {
+            let scalar = matches!(ret, Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Usize | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Char);
+            if scalar && f.body.tail.is_none() && !self.block_has_any_return(&f.body) {
+                let (line, col) = self.loc(f.span.start);
+                let d = Diagnostic::new(
+                    codes::FALL_THROUGH_DEFAULT,
+                    Severity::Warning,
+                    "type warning",
+                    &format!("函数 {} 声明返回 {} 但可能落空(缺省返回 {})", f.name, ret.display(), match ret { Ty::Str => "\"\"", Ty::Bool => "false", Ty::F32 | Ty::F64 => "0.0", _ => "0" }),
+                    line,
+                    col,
+                ).with_span(f.span.start, f.span.end);
+                self.diagnostics.push(d);
+            }
+        }
         self.cur_ret = saved_ret;
         self.pop_scope();
+    }
+
+    fn block_has_any_return(&self, b: &crate::ast::Block) -> bool {
+        for st in &b.stmts {
+            let hit = match st {
+                Stmt::Return(_) => true,
+                Stmt::If(i) => self.expr_has_any_return_t(&i.cond) || self.block_has_any_return(&i.then_branch) || i.else_branch.as_ref().map(|e| self.expr_has_any_return_t(e)).unwrap_or(false),
+                Stmt::While { cond, body, .. } => self.expr_has_any_return_t(&*cond) || self.block_has_any_return(body),
+                Stmt::For { iter, body, .. } => self.expr_has_any_return_t(&*iter) || self.block_has_any_return(body),
+                Stmt::Expr(e) | Stmt::Defer(e) => self.expr_has_any_return_t(&**e),
+                Stmt::TryCatch(t) => self.block_has_any_return(&t.try_block) || self.block_has_any_return(&t.catch_block),
+                Stmt::Block(b2) => self.block_has_any_return(b2),
+                _ => false,
+            };
+            if hit { return true; }
+        }
+        if let Some(t) = &b.tail { return self.expr_has_any_return_t(t); }
+        false
+    }
+
+    fn expr_has_any_return_t(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Block(b) => self.block_has_any_return(b),
+            Expr::If(i) => self.expr_has_any_return_t(&i.cond) || self.block_has_any_return(&i.then_branch) || i.else_branch.as_ref().map(|el| self.expr_has_any_return_t(el)).unwrap_or(false),
+            Expr::Match { scrutinee, arms, .. } => self.expr_has_any_return_t(scrutinee) || arms.iter().any(|a| self.expr_has_any_return_t(&a.value)),
+            Expr::Binary { lhs, rhs, .. } => self.expr_has_any_return_t(lhs) || self.expr_has_any_return_t(rhs),
+            Expr::Assign { target, value, .. } => self.expr_has_any_return_t(target) || self.expr_has_any_return_t(value),
+            Expr::Call { callee, args, .. } => self.expr_has_any_return_t(callee) || args.iter().any(|a| self.expr_has_any_return_t(&a.expr)),
+            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Unary { expr: base, .. } | Expr::Try(base) | Expr::Paren(base) => self.expr_has_any_return_t(base),
+            Expr::Closure { body, .. } => self.expr_has_any_return_t(body),
+            _ => false,
+        }
     }
 
     fn check_ui(&mut self, u: &crate::hir::UiInfo) {
@@ -615,6 +663,18 @@ impl<'a> TypeChecker<'a> {
                     let t = self.infer_expr(e);
                     if let Some(ret) = self.cur_ret.clone() {
                         if !Ty::assignable(&t, &ret) {
+                            // SD-15 包装即严格: 意外双重包装给一键修复建议
+                            if let Ty::OptionT(inner) = &t {
+                                if Ty::assignable(inner, &ret) {
+                                    self.err_sug(
+                                        codes::RETURN_TYPE_MISMATCH,
+                                        &format!("返回值多重包装: 期望 {}，实际 {}(值本身已是 Option)", ret.display(), t.display()),
+                                        expr_span(e),
+                                        "建议直接 return 值本身(去掉 Some 包装)".to_string(),
+                                    );
+                                    return;
+                                }
+                            }
                             self.err_sug(
                                 codes::RETURN_TYPE_MISMATCH,
                                 &format!("返回值类型不匹配：期望 {}，实际 {}", ret.display(), t.display()),
@@ -1122,6 +1182,31 @@ impl<'a> TypeChecker<'a> {
                             // 下标/键实参类型: Vec 索引整数; Map 键 String
                             let idx_ok = |t: &Ty| matches!(t, Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Usize | Ty::Unknown | Ty::Error);
                             let first = arg_tys.first();
+                            // SD-14 注解即契约: 插值与注解不符 = 错误(未注解容器 V=Unknown 自然放行)
+                            let mut value_bad: Option<(String, Ty, Ty)> = None;
+                            if args.len() >= 2 {
+                                let vty = self.infer_expr(&args[1].expr);
+                                match &bt {
+                                    Ty::Map(vt) if !matches!(vt.as_ref(), Ty::Unknown | Ty::Error) => {
+                                        if field == "set" || field == "insert" {
+                                            if !Ty::assignable(&vty, vt) && !matches!(vty, Ty::Unknown | Ty::Error) {
+                                                value_bad = Some((field.clone(), (**vt).clone(), vty));
+                                            }
+                                        }
+                                    }
+                                    Ty::Vec(et) if !matches!(et.as_ref(), Ty::Unknown | Ty::Error) => {
+                                        if field == "push" || field == "insert" || field == "set" {
+                                            let checked = if field == "insert" { args.get(2).map(|a| self.infer_expr(&a.expr)) } else { Some(vty.clone()) };
+                                            if let Some(vt2) = checked {
+                                                if !Ty::assignable(&vt2, et) && !matches!(vt2, Ty::Unknown | Ty::Error) {
+                                                    value_bad = Some((field.clone(), (**et).clone(), vt2));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             let type_bad = match field.as_str() {
                                 "get" | "set" | "insert" | "remove" if matches!(bt, Ty::Vec(_)) => {
                                     first.map(|t| !idx_ok(t)).unwrap_or(false)
@@ -1134,6 +1219,13 @@ impl<'a> TypeChecker<'a> {
                                 }
                                 _ => false,
                             };
+                            if let Some((mname, expected, actual)) = value_bad {
+                                self.err(
+                                    codes::CONTAINER_VALUE_TYPE,
+                                    &format!("容器插值类型不匹配: {} 期望 {}，实际 {}", mname, expected.display(), actual.display()),
+                                    span,
+                                );
+                            }
                             if type_bad {
                                 self.err(
                                     codes::METHOD_ARG_TYPE,
@@ -1156,6 +1248,19 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         if let Some(name) = callee_name {
+            // std 缺失值构造器推断(SD-15: Some/Ok/Err 携带载荷型, 使嵌套包装可静态拒绝)
+            match name.as_str() {
+                "Some" | "Ok" | "Err" => {
+                    let it = args.first().map(|a| self.infer_expr(&a.expr)).unwrap_or(Ty::Unknown);
+                    for a in args.iter().skip(1) { self.infer_expr(&a.expr); }
+                    return match name.as_str() {
+                        "Some" => Ty::OptionT(Box::new(it)),
+                        "Ok" => Ty::ResultT(Box::new(it), Box::new(Ty::Unknown)),
+                        _ => Ty::ResultT(Box::new(Ty::Unknown), Box::new(it)),
+                    };
+                }
+                _ => {}
+            }
             if let Some(enum_ty) = self.enum_variants.get(&name).cloned() {
                 // user enum variant constructor
                 for a in args {

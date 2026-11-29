@@ -190,6 +190,8 @@ pub struct Interp {
     structs: HashMap<String, Vec<(String, Option<ast::Type>)>>,
     /// enum variant name -> (enum type name, payload arity)
     variants: HashMap<String, (String, usize)>,
+    /// 变体名 -> 载荷类型(SD-13)
+    variant_payloads: HashMap<String, Vec<ast::Type>>,
     /// enum definitions by name
     enums: HashMap<String, Vec<String>>,
     /// impl methods by struct name (self bound as first param)
@@ -273,6 +275,7 @@ impl Interp {
             test_fns: Vec::new(),
             structs: HashMap::new(),
             variants: HashMap::new(),
+            variant_payloads: HashMap::new(),
             enums: HashMap::new(),
             impls: HashMap::new(),
             globals: HashMap::new(),
@@ -354,6 +357,10 @@ impl Interp {
                 Item::Enum(en) => {
                     let names: Vec<String> = en.variants.iter().map(|v| v.name.clone()).collect();
                     self.enums.insert(en.name.clone(), names.clone());
+                    // SD-13: 变体载荷类型(缺省返回/缺省构造需要)
+                    for v in &en.variants {
+                        self.variant_payloads.insert(v.name.clone(), v.payload.clone());
+                    }
                     for v in &en.variants {
                         self.variants
                             .insert(v.name.clone(), (en.name.clone(), v.payload.len()));
@@ -429,6 +436,52 @@ impl Interp {
     }
     // ---- function calls ----
 
+    /// SD-13 省略即缺省: 类型 -> 缺省值(宿主实现, 与 Rust 发射器 default_value 对齐)
+    fn default_value_of(&mut self, ty: Option<&ast::Type>) -> Value {
+        let Some(t) = ty else { return Value::Unit };
+        match t {
+            ast::Type::Path(pp) => {
+                let name = pp.segments.join("::");
+                if let Some(g) = pp.generics.first() {
+                    let g0 = g.first();
+                    return match name.as_str() {
+                        "Vec" => Value::Vec(std::sync::Arc::new(Vec::new())),
+                        "Map" => Value::Map(Default::default()),
+                        "Option" => Value::Option { some: false, value: Box::new(Value::Unit) },
+                        "Result" => Value::Result { ok: true, value: Box::new(g0.and_then(|t2| Some(self.default_value_of(Some(t2)))).unwrap_or(Value::Unit)) },
+                        _ => Value::Unit,
+                    };
+                }
+                match name.as_str() {
+                    "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" => Value::Int(0),
+                    "f32" | "f64" => Value::Float(0.0),
+                    "bool" => Value::Bool(false),
+                    "String" | "char" => Value::Str(std::sync::Arc::from(String::new())),
+                    _ => {
+                        // Named: 结构体(字段缺省) / 枚举(首变体载荷缺省)
+                        if let Some(fields) = self.structs.get(&name).cloned() {
+                            let vals: Vec<(String, Value)> = fields.iter()
+                                .map(|(fn2, ft)| (fn2.clone(), self.default_value_of(ft.as_ref())))
+                                .collect();
+                            return Value::Struct { ty: name, fields: vals };
+                        }
+                        if let Some(vs) = self.enums.get(&name).cloned() {
+                            if let Some(first) = vs.first() {
+                                let pts = self.variant_payloads.get(first).cloned().unwrap_or_default();
+                                let payload: Vec<Value> = pts.iter()
+                                    .map(|t2| self.default_value_of(Some(t2)))
+                                    .collect();
+                                return Value::Variant { ty: name, name: first.clone(), payload };
+                            }
+                        }
+                        Value::Unit
+                    }
+                }
+            }
+            _ => Value::Unit,
+        }
+    }
+
     fn call_fn(&mut self, f: &ast::FnDef, args: &[Value]) -> Result<Value, RtError> {
         self.call_depth += 1;
         if self.call_depth > 50000 {
@@ -480,7 +533,15 @@ impl Interp {
             Ok((cf, tail_val)) => {
                 match cf {
                     ControlFlow::Return(v) => Ok(v),
-                    _ => Ok(tail_val),
+                    // SD-13 省略即缺省: 非Unit声明型落空 -> 缺省值(无注解 = Unit 现状不变)
+                    _ => {
+                        // 落空(tail_val=Unit)才补缺省; 尾表达式的值原样保留
+                        if matches!(tail_val, Value::Unit) && f.sig.ret.is_some() {
+                            Ok(self.default_value_of(f.sig.ret.as_ref()))
+                        } else {
+                            Ok(tail_val)
+                        }
+                    }
                 }
             }
             // ? on an Err inside this function makes the function return Err
@@ -940,7 +1001,16 @@ impl Interp {
                 for (fname, fexpr) in fields {
                     vals.push((fname.clone(), self.eval(env, fexpr)?));
                 }
-                Ok(Value::Struct { ty: name.segments.join("::"), fields: vals })
+                // SD-13 省略即缺省: 省略字段按声明型补缺省(此前 Nil)
+                let ty_name = name.segments.join("::");
+                if let Some(declared) = self.structs.get(&ty_name).cloned() {
+                    for (dfn, dft) in &declared {
+                        if !vals.iter().any(|(vn, _)| vn == dfn) {
+                            vals.push((dfn.clone(), self.default_value_of(dft.as_ref())));
+                        }
+                    }
+                }
+                Ok(Value::Struct { ty: ty_name, fields: vals })
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval(env, expr)?;
