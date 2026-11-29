@@ -1,0 +1,7 @@
+#AOCI-ROOT-MANIFEST: 1
+#Format-Version: cognition-volumes/v1
+#Locale: en-US
+#Project: Aine is a self-hosted language: Rust interpreter, Aine-to-C compiler via zig cc, IDE; D16 Rust emission is primary. flowc holds the compiler, examples, conformance suites, vendored editor libs.
+#Global-Invariants: - D16 Rust emission is the primary path; the C path is frozen, dual-path-verified. - Semantics are governed by the SD rulings in docs/audit: value semantics, 64-bit arithmetic domain, SD-13 omission-as-default, SD-14 annotation-as-contract, SD-15 wrap-as-strict; Rust emitter, C emitter and interpreter must stay aligned. - Differential gates (parse_diff, rust_diff, cargo tests) are the acceptance criteria; aine run hard-gates on typeck errors. - Vendored Scintilla/Lexilla stay byte-identical to upstream; Aine changes live only in aine.* files.
+#Volume: id=meta kind=meta path=aoci.meta.txt format=meta-v1 depends=- state=enabled
+#Volume: id=code kind=code path=aoci.code.txt format=object-fras-v2 depends=meta state=enabled
