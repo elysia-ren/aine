@@ -12,6 +12,7 @@ target3/
 *.c
 *.o
 *.obj
+*.exp
 
 # 调试脚本与输出
 _dbg*.py
