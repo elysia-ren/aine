@@ -18,8 +18,11 @@ SKIP = {
 NONDET = {'bench', 'benchpush', 'bigstr', 'http', 'json', 'clock'}
 
 def run(cmd, timeout=300):
+    # SD-16: UI 程序的编译产物在差分环境强制无头(不进消息循环); 对非 UI 程序无害
+    env = dict(os.environ)
+    env['AINE_UI_HEADLESS'] = '1'
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, shell=False)
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, shell=False, env=env)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, b'', b'TIMEOUT'

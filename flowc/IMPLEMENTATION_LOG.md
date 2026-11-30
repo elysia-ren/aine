@@ -1881,3 +1881,32 @@ host 31 + fixpoint + cargo 177 + 9 程序 build 全绿。
 
 ### 详细状态
 - 见 docs/AINE_STUDIO_STATUS.md
+
+## M7-R1:Rust 发射路径 UI 运行时(SD-16 双模,W54-d 关闭)— 完成 ✅(2026-11-30)
+
+差分 67/125 的唯一残余 W54-d 收口。UI 运行时以 **PRELUDE 内嵌纯 std 代码**进产物(差分 harness 裸 rustc 零依赖约束不变),Rust 侧 `#[link(user32/gdi32)]` 直接 FFI 开真窗口,与 C 路径 `ui_run()` 同构但独立实现(C 冻结不动)。
+
+### SD-16 UI 双模语义(05-补遗定稿)
+- **控件句柄**:Window/Text/Input/Button/List 调用分配 i32 句柄;`Input(占位, "全局名")`/`List("全局名")` 句柄注入具名 @global;`Button(标签, "回调名")` 登记零参回调
+- **解释执行 = 无头**:建模型(句柄/文本槽/列表项)不进消息循环,无输出
+- **编译产物 = 真窗口**:Win32 原生控件,ui{} 块尾自动进消息循环;`AINE_UI_HEADLESS` 退化为无头(差分自动化)
+- **原语两模一致**:get_text/set_text/listbox_add/clear/selected
+- **块尾提升规则**(实现期发现):parse_block 把块末位表达式提升为 tail 不入 stmts——ui 块与 Window 子块遍历必须 stmts+tail 双覆盖,否则末位控件静默丢失(List 作子块末位时句柄注入失效实测)
+
+### 实现
+- `src/rust_emit.rs`:PRELUDE 追加 `__ui_*` 运行时(RegisterClassW/CreateWindowExW/消息循环/WM_COMMAND 回调派发/DEFAULT_GUI_FONT/父窗口纵向游标布局);`ui_block_expr`/`ui_expr`/`ui_arg` 发射(控件构造 + `*__g_X()` 句柄注入 + `__ui_on` 登记);`__cb_<name>` extern "C" 回调包装;call() 原语映射(get_text/set_text/listbox_*)
+- `src/interp.rs`:无头模型(ui_handles/ui_texts/ui_lists)+ `ui_decl_stmts`/`ui_decl_expr` 声明式遍历(替代原样 exec,控件分配句柄、闭包子块递归);原语臂从"仅原生报错"改为无头实现;Nil 臂补齐 Input/Panel/ListItem
+- `src/parser.rs` 小修:parse_ui 的 `@state let` 补置 is_state(与 @state var 对齐,G2.0 ①)
+- `conformance/rust_diff.py`:run() 统一注入 AINE_UI_HEADLESS=1
+- 布局修复(真窗口实测发现):子控件纵向游标须推进**父窗口**槽(原写子控件槽导致五控件全叠 y=8);DEFAULT_GUI_FONT 发射(WM_SETFONT),否则控件回落 System 位图粗体
+- 链接修复:GetClientRect 是唯一无 A/W 变体的 Win32 函数(user32.lib 无 GetClientRectW),声明须用原名
+
+### 测试与验证
+- cargo **183**(基线 180 + 新 3):无头句柄注入绑定(uiwidgets 同构)、原语往返(input_new/listbox_new 直调)、发射冒烟(构造/注入/`__cb_on_add`/`__ui_on`/`__ui_run` 全断言)
+- 差分 **68/125**:uiwidgets DIFF_PASS,零回归
+- parse_diff **13/13** 保持;C 路径四 facade 不动
+- **真窗口实测**(rustc 产物):五控件自顶向下正确布局;输入 "hello aine" → Add → 列表出现该项且输入框清空(空输入守卫生效);点选第二项 → Selected → 输入框回显 "selected: 1";关闭 → WM_DESTROY → PostQuitMessage → exit 0
+
+### 登记(后续 M7-R2)
+- 项级 `ui Name { @state, render }` 组件形(account_book/counter 的声明式全套:TextInput/bind/ListItem/List(r) =>)
+- @state 响应式、动画、热重载;rt_* 自绘轨与 sci_* Scintilla 轨仍归 C 路径/ide.aine

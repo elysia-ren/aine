@@ -658,7 +658,8 @@ impl<'a> Parser<'a> {
                     let _decorator = self.parse_ident_like(); // 'state'/'global'
                     if self.at(TokenKind::KwLet) {
                         if let Some(stmt) = self.parse_let_stmt(true) {
-                            if let Stmt::Let(ls) = stmt {
+                            if let Stmt::Let(mut ls) = stmt {
+                                ls.is_state = true; // G2.0 ①: @state let 与 @state var 同为 UI 状态
                                 states.push(ls);
                             }
                         }

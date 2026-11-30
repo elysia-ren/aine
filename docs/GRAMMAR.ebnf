@@ -57,7 +57,7 @@ ExternBlock    = 'extern' [ StringLiteral ] '{' { FnSig } '}' ;
 GlobalState    = '@global' ( 'let' | 'var' ) Identifier ':' Type [ '=' Expr ] ;
 ModDecl        = ( 'mod' | 'module' ) Identifier [ Block ] ;   (* 无 Block = 文件模块 name.aine *)
 Import         = 'import' PathExpr ;
-UiDef          = 'ui' Identifier '{' { UiItem } '}' ;           (* 运行时占位: 解析面即全部 *)
+UiDef          = 'ui' Identifier '{' { UiItem } '}' ;           (* 项级组件形: 语法已定, 可执行发射 M7-R2(SD-16 已实现语句级控件块) *)
 TypeAlias      = 'type' Identifier '=' Type ;
 
 (* ===================== 类型(SD-10: 宽度 = 存储标注) ===================== *)
@@ -91,7 +91,7 @@ ContinueStmt   = 'continue' ';'?
 DeferStmt      = 'defer' Expr ';'?                  (* 执行时求值(W30); 全退出路径 LIFO(SD-2) *)
 TryCatchStmt   = 'try' Block 'catch' '(' [ Identifier ':' Type ] ')' Block ;
 GoStmt         = 'go' '!'? Block ;                  (* 运行时占位: 同步块 *)
-UiStmt         = 'ui' Block ;                       (* 运行时占位 *)
+UiStmt         = 'ui' Block ;                       (* SD-16: 控件声明块 — 无头(解释)/真窗口(编译)双模, 已实现 *)
 ExprStmt       = Expr ';'?
 MatchStmtExpr  = MatchExpr ;                        (* 语句位的 match = 表达式语句 *)
 
@@ -140,7 +140,7 @@ MatchPattern   = '_'
 IfExpr         = 'if' Expr Block [ 'else' ( IfExpr | Block ) ] ;
 BlockExpr      = Block ;
 GoExpr         = 'go' '!'? Block ;
-UiExpr         = 'ui' Block ;
+UiExpr         = 'ui' Block ;                       (* SD-16: 同 UiStmt, 已实现 *)
 PathOrCall     = PathHead { CallSuffix | IndexSuffix | FieldSuffix | TrySuffix } ;
 PathHead       = Identifier { '::' Identifier } ;
 

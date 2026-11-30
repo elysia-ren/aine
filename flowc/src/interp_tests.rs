@@ -124,6 +124,57 @@ mod tests {
         assert!(out.contains("[ui] 组件 AccountBook 渲染"), "got: {out}");
     }
 
+    // ---- SD-16 无头 UI 模型: 控件句柄注入 + 原语往返 ----
+
+    #[test]
+    fn ui_headless_handles_bind_globals() {
+        // uiwidgets 同构: Input/List 把句柄写入具名 @global(与编译产物无头分支一致)
+        let out = run_ok(concat!(
+            "@global var entry: i32 = 0\n",
+            "@global var list: i32 = 0\n",
+            "fn on_add() {\n",
+            "    let t: String = get_text(entry)\n",
+            "    if t.len() > 0 {\n",
+            "        listbox_add(list, t)\n",
+            "        set_text(entry, \"\")\n",
+            "    }\n",
+            "}\n",
+            "fn main() {\n",
+            "    ui {\n",
+            "        Window(\"Aine Widgets\", 320, 340) {\n",
+            "            Text(\"Aine widgets demo\")\n",
+            "            Input(\"type here...\", \"entry\")\n",
+            "            Button(\"Add\", \"on_add\")\n",
+            "            List(\"list\")\n",
+            "        }\n",
+            "    }\n",
+            "    print(entry > 0)\n",
+            "    print(list > 0)\n",
+            "    print(list > entry)\n",
+            "}"
+        ));
+        assert_eq!(out, "true\ntrue\ntrue\n");
+    }
+
+    #[test]
+    fn ui_headless_primitive_roundtrip() {
+        // 原语在无头模型下读写一致(get/set/listbox), 与编译产物无头分支语义对齐
+        let out = run_ok(concat!(
+            "fn main() {\n",
+            "    let h: i32 = input_new(\"\")\n",
+            "    set_text(h, \"hello\")\n",
+            "    print(get_text(h))\n",
+            "    let l: i32 = listbox_new(0)\n",
+            "    listbox_add(l, \"a\")\n",
+            "    listbox_add(l, \"b\")\n",
+            "    print(listbox_selected(l))\n",
+            "    listbox_clear(l)\n",
+            "    print(listbox_selected(l))\n",
+            "}"
+        ));
+        assert_eq!(out, "hello\n-1\n-1\n");
+    }
+
     #[test]
     fn aine_lexer_example_runs() {
         let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "examples", "lexer.aine"].iter().collect();

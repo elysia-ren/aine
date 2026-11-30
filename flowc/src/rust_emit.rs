@@ -400,6 +400,260 @@ fn __bytes_to_string(bytes: &Vec<i64>) -> String {
     for b in bytes { r.push(*b as u8 as char); }
     r
 }
+
+// ===== UI 运行时 (SD-16 双模) =====
+// 编译产物 = 真窗口(Win32 原生控件); AINE_UI_HEADLESS=1 = 无头(仅建模型, 不进消息循环)。
+// 解释执行(aine run)恒为无头语义, 与此处无头分支一致。
+#[repr(C)]
+struct __MsgW { hwnd: isize, message: u32, wparam: usize, lparam: isize, time: u32, ptx: i32, pty: i32 }
+#[repr(C)]
+struct __WndClassW { style: u32, proc_: usize, cls_extra: i32, wnd_extra: i32, inst: isize, icon: isize, cursor: isize, brush: isize, menu: *const u16, class: *const u16, icon_sm: isize }
+#[repr(C)]
+struct __RectW { l: i32, t: i32, r: i32, b: i32 }
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(wc: *const __WndClassW) -> u16;
+    fn CreateWindowExW(ex: u32, cls: *const u16, text: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, inst: isize, param: isize) -> isize;
+    fn ShowWindow(h: isize, cmd: i32) -> i32;
+    fn GetMessageW(msg: *mut __MsgW, h: isize, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const __MsgW) -> i32;
+    fn DispatchMessageW(msg: *const __MsgW) -> isize;
+    fn SendMessageW(h: isize, m: u32, w: usize, l: isize) -> isize;
+    fn GetWindowTextW(h: isize, buf: *mut u16, max: i32) -> i32;
+    fn SetWindowTextW(h: isize, text: *const u16) -> i32;
+    fn PostQuitMessage(code: i32);
+    fn DefWindowProcW(h: isize, m: u32, w: usize, l: isize) -> isize;
+    fn GetClientRect(h: isize, r: *mut __RectW) -> i32;
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn GetStockObject(i: i32) -> isize;
+}
+
+fn __wstr(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+const __UIK_WINDOW: u8 = 0;
+const __UIK_TEXT: u8 = 1;
+const __UIK_INPUT: u8 = 2;
+const __UIK_BUTTON: u8 = 3;
+const __UIK_LIST: u8 = 4;
+
+struct __UiWidget { kind: u8, hwnd: isize, cb: String, items: Vec<String>, sel: i32, y: i32, cw: i32, text: String }
+static __UI_WS: std::sync::OnceLock<std::sync::Mutex<Vec<__UiWidget>>> = std::sync::OnceLock::new();
+fn __ui_ws() -> std::sync::MutexGuard<'static, Vec<__UiWidget>> {
+    __UI_WS.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock().unwrap()
+}
+static __UI_CBS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, usize)>>> = std::sync::OnceLock::new();
+fn __ui_cbs() -> std::sync::MutexGuard<'static, Vec<(String, usize)>> {
+    __UI_CBS.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock().unwrap()
+}
+static __UI_HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn __ui_headless() -> bool {
+    *__UI_HEADLESS.get_or_init(|| std::env::var("AINE_UI_HEADLESS").map(|v| v != "0").unwrap_or(false))
+}
+
+extern "system" fn __ui_wndproc(h: isize, m: u32, w: usize, l: isize) -> isize {
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_COMMAND: u32 = 0x0111;
+    if m == WM_DESTROY { unsafe { PostQuitMessage(0); } return 0; }
+    if m == WM_COMMAND && (w >> 16) == 0 {
+        // l = 控件 hwnd; 找到按钮 -> 回调名 -> 调用(锁先释放防重入死锁)
+        let cb = {
+            let widgets = __ui_ws();
+            widgets.iter()
+                .filter(|wd| wd.kind == __UIK_BUTTON && wd.hwnd == l && !wd.cb.is_empty())
+                .map(|wd| wd.cb.clone())
+                .next()
+        };
+        if let Some(name) = cb {
+            let faddr = __ui_cbs().iter().find(|(n, _)| *n == name).map(|(_, a)| *a);
+            if let Some(a) = faddr {
+                let f: extern "C" fn() = unsafe { std::mem::transmute(a) };
+                f();
+            }
+        }
+    }
+    unsafe { DefWindowProcW(h, m, w, l) }
+}
+
+fn __ui_window_new(title: &str, w: i64, h: i64) -> i64 {
+    let headless = __ui_headless();
+    let mut hwnd: isize = 0;
+    let mut cw: i32 = 0;
+    if !headless {
+        unsafe {
+            static REG: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if REG.get().is_none() {
+                let cls = __wstr("aine_window");
+                let wc = __WndClassW {
+                    style: 0, proc_: __ui_wndproc as usize, cls_extra: 0, wnd_extra: 0,
+                    inst: 0, icon: 0, cursor: 0, brush: 5, menu: std::ptr::null(),
+                    class: cls.as_ptr(), icon_sm: 0,
+                };
+                RegisterClassW(&wc);
+                REG.set(()).ok();
+            }
+            let t = __wstr(title);
+            // x/y = CW_USEDEFAULT(i32::MIN); WS_OVERLAPPEDWINDOW|WS_VISIBLE
+            hwnd = CreateWindowExW(0, __wstr("aine_window").as_ptr(), t.as_ptr(),
+                0x00CF0000u32 | 0x10000000u32, (-2147483648i32), 0, w as i32, h as i32,
+                0, 0, 0, 0);
+            let mut r = __RectW { l: 0, t: 0, r: 0, b: 0 };
+            GetClientRect(hwnd, &mut r);
+            cw = r.r - r.l;
+            ShowWindow(hwnd, 5);
+        }
+    }
+    let mut ws = __ui_ws();
+    ws.push(__UiWidget { kind: __UIK_WINDOW, hwnd, cb: String::new(), items: Vec::new(), sel: -1, y: 8, cw, text: title.to_string() });
+    ws.len() as i64
+}
+
+fn __ui_add_child(kind: u8, parent: i64, cb: String, h: i32) -> i64 {
+    let mut ws = __ui_ws();
+    let pidx = (parent.max(1) as usize).checked_sub(1).unwrap_or(0);
+    let (phwnd, py, pcw) = match ws.get(pidx) {
+        Some(p) => (p.hwnd, p.y, p.cw),
+        None => (0, 8, 0),
+    };
+    let x = 16i32;
+    let w = (pcw - 32).max(80);
+    let y = py;
+    let headless = __ui_headless();
+    let mut hwnd: isize = 0;
+    if !headless && phwnd != 0 {
+        unsafe {
+            let (cls, text, style): (&str, &str, u32) = match kind {
+                __UIK_TEXT => ("STATIC", "", 0),
+                __UIK_INPUT => ("EDIT", "", 0x00800000),          // WS_BORDER
+                __UIK_BUTTON => ("BUTTON", "", 0),
+                _ => ("LISTBOX", "", 0x00800000 | 0x0001),        // WS_BORDER|LBS_NOTIFY
+            };
+            let c = __wstr(cls);
+            let t = __wstr(text);
+            // WS_CHILD|WS_VISIBLE
+            hwnd = CreateWindowExW(0, c.as_ptr(), t.as_ptr(), style | 0x40000000u32 | 0x10000000u32,
+                x, y, w, h, phwnd, 0, 0, 0);
+            // 默认 GUI 字体(否则控件回落到粗体 System 位图字体)
+            SendMessageW(hwnd, 0x0030, GetStockObject(17) as usize, 1); // WM_SETFONT DEFAULT_GUI_FONT
+        }
+    }
+    // 推进父窗口的纵向游标(子控件自顶向下依次排列)
+    if let Some(p) = ws.get_mut(pidx) { p.y = y + h + 8; }
+    ws.push(__UiWidget { kind, hwnd, cb, items: Vec::new(), sel: -1, y: 8, cw: 0, text: String::new() });
+    ws.len() as i64
+}
+
+fn __ui_text_new(parent: i64, text: &str) -> i64 {
+    let hd = __ui_add_child(__UIK_TEXT, parent, String::new(), 26);
+    let mut ws = __ui_ws();
+    if let Some(wd) = ws.get_mut((hd as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        wd.text = text.to_string();
+        if !__ui_headless() && wd.hwnd != 0 {
+            let t = __wstr(text);
+            unsafe { SetWindowTextW(wd.hwnd, t.as_ptr()); }
+        }
+    }
+    hd
+}
+
+fn __ui_input_new(parent: i64, _placeholder: &str) -> i64 { __ui_add_child(__UIK_INPUT, parent, String::new(), 28) }
+fn __ui_button_new(parent: i64, label: &str, cb: &str) -> i64 {
+    let hd = __ui_add_child(__UIK_BUTTON, parent, cb.to_string(), 32);
+    if !__ui_headless() {
+        let ws = __ui_ws();
+        if let Some(wd) = ws.get((hd as usize) - 1) {
+            if wd.hwnd != 0 {
+                let t = __wstr(label);
+                unsafe { SetWindowTextW(wd.hwnd, t.as_ptr()); }
+            }
+        }
+    }
+    hd
+}
+fn __ui_listbox_new(parent: i64) -> i64 { __ui_add_child(__UIK_LIST, parent, String::new(), 130) }
+
+fn __ui_get_text(h: i64) -> String {
+    let ws = __ui_ws();
+    match ws.get((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        Some(wd) => {
+            if !__ui_headless() && wd.hwnd != 0 {
+                let mut buf = [0u16; 1024];
+                let n = unsafe { GetWindowTextW(wd.hwnd, buf.as_mut_ptr(), 1024) };
+                String::from_utf16_lossy(&buf[..n.max(0) as usize])
+            } else {
+                wd.text.clone()
+            }
+        }
+        None => { eprintln!("[ui] 无效句柄 {}", h); String::new() }
+    }
+}
+fn __ui_set_text(h: i64, s: &str) {
+    let mut ws = __ui_ws();
+    if let Some(wd) = ws.get_mut((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        wd.text = s.to_string();
+        if !__ui_headless() && wd.hwnd != 0 {
+            let t = __wstr(s);
+            unsafe { SetWindowTextW(wd.hwnd, t.as_ptr()); }
+        }
+    } else {
+        eprintln!("[ui] 无效句柄 {}", h);
+    }
+}
+fn __ui_listbox_add(h: i64, s: &str) {
+    let mut ws = __ui_ws();
+    if let Some(wd) = ws.get_mut((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        if !__ui_headless() && wd.hwnd != 0 {
+            let t = __wstr(s);
+            unsafe { SendMessageW(wd.hwnd, 0x0180, 0, t.as_ptr() as isize); } // LB_ADDSTRING
+        }
+        wd.items.push(s.to_string());
+    } else {
+        eprintln!("[ui] 无效句柄 {}", h);
+    }
+}
+fn __ui_listbox_clear(h: i64) {
+    let mut ws = __ui_ws();
+    if let Some(wd) = ws.get_mut((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        if !__ui_headless() && wd.hwnd != 0 {
+            unsafe { SendMessageW(wd.hwnd, 0x0184, 0, 0); } // LB_RESETCONTENT
+        }
+        wd.items.clear();
+        wd.sel = -1;
+    }
+}
+fn __ui_listbox_selected(h: i64) -> i64 {
+    let mut ws = __ui_ws();
+    match ws.get_mut((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        Some(wd) => {
+            if !__ui_headless() && wd.hwnd != 0 {
+                let sel = unsafe { SendMessageW(wd.hwnd, 0x0188, 0, 0) } as i64; // LB_GETCURSEL
+                wd.sel = sel as i32;
+                sel
+            } else {
+                wd.sel as i64
+            }
+        }
+        None => { eprintln!("[ui] 无效句柄 {}", h); -1 }
+    }
+}
+fn __ui_on(name: &str, f: extern "C" fn()) {
+    let mut cbs = __ui_cbs();
+    if !cbs.iter().any(|(n, _)| n == name) {
+        cbs.push((name.to_string(), f as usize));
+    }
+}
+fn __ui_run() {
+    if __ui_headless() { return; }
+    unsafe {
+        let mut msg = __MsgW { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, ptx: 0, pty: 0 };
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
 "#;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -510,6 +764,10 @@ struct Emitter {
     tmp_n: usize,
     /// 异构 Map(W54-b): 检测到混装的未注解 Map 变量名 -> 发射为 __Map<__Val>
     dyn_maps: Vec<String>,
+    /// SD-16: ui{} 块引用的回调名(Button 第二参) — 顶层 __cb_* 包装发射用
+    ui_cbs: Vec<String>,
+    /// SD-16: ui 块内控件临时变量计数(每 UiOp 复位)
+    ui_n: usize,
     loop_depth: usize,
     vars: Vec<(String, RTy)>,
     cur_ret: RTy,
@@ -529,6 +787,8 @@ impl Emitter {
             global_defs: Vec::new(),
             tmp_n: 0,
             dyn_maps: Vec::new(),
+            ui_cbs: Vec::new(),
+            ui_n: 0,
             loop_depth: 0,
             vars: Vec::new(),
             cur_ret: RTy::Unit,
@@ -822,6 +1082,19 @@ impl Emitter {
                 Item::Fn(f) => out.push_str(&self.emit_fn(f)),
                 _ => {}
             }
+        }
+        // SD-16: ui{} 回调包装(extern "C" fn __cb_x() { x(); }) — 只为真实存在的零参 fn
+        let mut seen: Vec<String> = Vec::new();
+        let cbs = self.ui_cbs.clone();
+        for n in &cbs {
+            if seen.contains(n) { continue; }
+            seen.push(n.clone());
+            if !self.fns.contains_key(n) { continue; }
+            out.push_str(&format!(
+                "extern \"C\" fn __cb_{}() {{\n    {}();\n}}\n\n",
+                esc_name(n),
+                esc_name(n)
+            ));
         }
         out
     }
@@ -1624,13 +1897,147 @@ impl Emitter {
                 format!("move |{}| {}", ps.join(", "), self.expr(body))
             }
             Expr::Go { .. } => "/* go: 占位 */".into(),
-            Expr::UiOp { .. } => "/* ui: 占位 */".into(),
+            Expr::UiOp { block, .. } => self.ui_block_expr(block),
             Expr::Paren(x) => format!("({})", self.expr(x)),
             Expr::Tuple(items) => {
                 let parts: Vec<String> = items.iter().map(|x| self.expr(x)).collect();
                 format!("({})", parts.join(", "))
             }
         }
+    }
+
+    // ===== SD-16: ui{} 块发射 =====
+    // 控件构造为真实语句; Window 的尾随块 = 子控件作用域(parent 句柄线穿);
+    // Input/List 第二参字符串字面量 = 具名 @global 句柄注入; Button 第二参 = 回调名;
+    // 块尾登记 __ui_on + __ui_run()(HEADLESS 环境变量下运行时自动跳过消息循环)。
+    fn ui_block_expr(&mut self, b: &crate::ast::Block) -> String {
+        self.ui_n = 0;
+        let mut out = String::from("{\n");
+        self.ui_stmts(&b.stmts, "0", &mut out);
+        if let Some(t) = &b.tail {
+            // 单语句块: 尾表达式即控件构造(parse_block 把末位 Expr 提升为 tail)
+            self.ui_expr(t, "0", &mut out);
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let cbs = self.ui_cbs.clone();
+        for n in &cbs {
+            if seen.contains(n) { continue; }
+            if !self.fns.contains_key(n) { continue; }
+            seen.push(n.clone());
+            out.push_str(&format!("    __ui_on({}, __cb_{});\n", rust_str_lit(n), esc_name(n)));
+        }
+        out.push_str("    __ui_run();\n}");
+        out
+    }
+
+    fn ui_stmts(&mut self, stmts: &[Stmt], parent: &str, out: &mut String) {
+        for st in stmts {
+            match st {
+                Stmt::Expr(e) => self.ui_expr(e, parent, out),
+                other => {
+                    let s = self.stmt(other, 0);
+                    out.push_str("    ");
+                    out.push_str(&s);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    /// ui 块内实参发射: Str 实参加 &(产物约定 expr(Str) 出 String, __ui_* 收 &str)
+    fn ui_arg(&mut self, a: &crate::ast::CallArg) -> String {
+        let is_s = matches!(self.infer(&a.expr), RTy::Str);
+        let x = self.expr(&a.expr);
+        if is_s { format!("&{}", x) } else { x }
+    }
+
+    fn ui_expr(&mut self, e: &Expr, parent: &str, out: &mut String) {
+        // ui 块内嵌套 ui{}/go{} — R1 不支持, 原样占位
+        if matches!(e, Expr::UiOp { .. } | Expr::Go { .. }) {
+            out.push_str("    /* ui/go: 占位 */\n");
+            return;
+        }
+        if let Expr::Call { callee, args, .. } = e {
+            if let Expr::Ident { name, .. } = &**callee {
+                match name.as_str() {
+                    "Window" => {
+                        let title = args.first().map(|a| self.ui_arg(a)).unwrap_or_else(|| "\"\"".into());
+                        let w = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_else(|| "320".into());
+                        let h = args.get(2).map(|a| self.expr(&a.expr)).unwrap_or_else(|| "240".into());
+                        let v = format!("__ui_w{}", self.ui_n);
+                        self.ui_n += 1;
+                        out.push_str(&format!("    let {} = __ui_window_new({}, {}, {});\n", v, title, w, h));
+                        for a in args {
+                            if let Expr::Closure { body, .. } = &a.expr {
+                                if let Expr::Block(cb) = &**body {
+                                    self.ui_stmts(&cb.stmts, &v, out);
+                                    if let Some(t) = &cb.tail {
+                                        self.ui_expr(t, &v, out);
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    "Text" => {
+                        let t0 = args.first().map(|a| self.ui_arg(a)).unwrap_or_else(|| "\"\"".into());
+                        out.push_str(&format!("    let _ = __ui_text_new({}, {});\n", parent, t0));
+                        return;
+                    }
+                    "Input" => {
+                        let ph = args.first().map(|a| self.ui_arg(a)).unwrap_or_else(|| "\"\"".into());
+                        let bind = args.get(1).and_then(|a| match &a.expr {
+                            Expr::Str(s) => Some(s.clone()),
+                            _ => None,
+                        });
+                        let call = format!("__ui_input_new({}, {})", parent, ph);
+                        match bind {
+                            Some(g) if self.globals.contains_key(&g) => {
+                                out.push_str(&format!("    *__g_{}() = {};\n", esc_name(&g), call));
+                            }
+                            _ => out.push_str(&format!("    let _ = {};\n", call)),
+                        }
+                        return;
+                    }
+                    "Button" => {
+                        let label = args.first().map(|a| self.ui_arg(a)).unwrap_or_else(|| "\"\"".into());
+                        let cb = args.get(1).and_then(|a| match &a.expr {
+                            Expr::Str(s) => Some(s.clone()),
+                            _ => None,
+                        });
+                        match cb {
+                            Some(c) if self.fns.contains_key(&c) => {
+                                if !self.ui_cbs.contains(&c) { self.ui_cbs.push(c.clone()); }
+                                out.push_str(&format!("    let _ = __ui_button_new({}, {}, {});\n",
+                                    parent, label, rust_str_lit(&c)));
+                            }
+                            _ => out.push_str(&format!("    let _ = __ui_button_new({}, {}, \"\");\n", parent, label)),
+                        }
+                        return;
+                    }
+                    "List" => {
+                        let bind = args.first().and_then(|a| match &a.expr {
+                            Expr::Str(s) => Some(s.clone()),
+                            _ => None,
+                        });
+                        let call = format!("__ui_listbox_new({})", parent);
+                        match bind {
+                            Some(g) if self.globals.contains_key(&g) => {
+                                out.push_str(&format!("    *__g_{}() = {};\n", esc_name(&g), call));
+                            }
+                            _ => out.push_str(&format!("    let _ = {};\n", call)),
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 非控件表达式语句
+        let s = self.expr(e);
+        out.push_str("    ");
+        out.push_str(&s);
+        out.push_str(";\n");
     }
 
     fn binop(&mut self, op: &BinOp, lhs: &Expr, rhs: &Expr) -> String {
@@ -1868,6 +2275,29 @@ impl Emitter {
                     "env" => {
                         let k = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__env(&{})", k);
+                    }
+                    // SD-16 UI 原语: 编译产物直接调 Win32 运行时(解释器为无头同构模型)
+                    "get_text" => {
+                        let h = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__ui_get_text({})", h);
+                    }
+                    "set_text" => {
+                        let h = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let s = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__ui_set_text({}, &{})", h, s);
+                    }
+                    "listbox_add" => {
+                        let h = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let s = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__ui_listbox_add({}, &{})", h, s);
+                    }
+                    "listbox_clear" => {
+                        let h = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__ui_listbox_clear({})", h);
+                    }
+                    "listbox_selected" => {
+                        let h = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__ui_listbox_selected({})", h);
                     }
                     _ => esc_name(name),
                 }

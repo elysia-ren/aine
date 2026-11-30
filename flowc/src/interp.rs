@@ -202,6 +202,12 @@ pub struct Interp {
     components: std::collections::HashSet<String>,
     /// ui component definitions (UI 运行时渲染)
     ui_defs: std::collections::HashMap<String, ast::UiDef>,
+    /// SD-16 无头 UI 模型: 句柄计数(解释执行恒无头; 编译产物=真窗口)
+    ui_handles: i64,
+    /// SD-16 无头 UI 模型: 控件文本槽(句柄 -> 文本)
+    ui_texts: std::collections::HashMap<i64, String>,
+    /// SD-16 无头 UI 模型: 列表控件状态(句柄 -> (项, 选中))
+    ui_lists: std::collections::HashMap<i64, (Vec<String>, i32)>,
     /// output sink (captured by tests)
     pub output: String,
     /// read_line 注入缓冲(测试/服务用): 优先消费, 空则读真实 stdin
@@ -281,6 +287,9 @@ impl Interp {
             globals: HashMap::new(),
             components: std::collections::HashSet::new(),
             ui_defs: std::collections::HashMap::new(),
+            ui_handles: 0,
+            ui_texts: std::collections::HashMap::new(),
+            ui_lists: std::collections::HashMap::new(),
             output: String::new(),
             input_lines: std::collections::VecDeque::new(),
             breakpoints: std::collections::HashSet::new(),
@@ -717,6 +726,74 @@ impl Interp {
                 Ok((ControlFlow::Ok, v))
             }
         }
+    }
+
+    /// SD-16 无头 UI: ui{} 块声明式遍历 — 控件调用分配句柄(不进普通调用路径),
+    /// Input 第二参 / List 第一参为具名 @global 时注入句柄, Window 尾随块 = 子控件作用域。
+    /// 非控件语句正常执行(与发射器 ui_stmts 同构)。
+    fn ui_decl_stmts(&mut self, env: &mut Env, stmts: &[Stmt], defers: &mut Vec<Expr>) -> Result<Value, RtError> {
+        let mut last = Value::Unit;
+        for st in stmts {
+            match st {
+                Stmt::Expr(e) => { last = self.ui_decl_expr(env, e, defers)?; }
+                other => {
+                    self.exec_stmt(env, other, defers)?;
+                }
+            }
+        }
+        Ok(last)
+    }
+
+    fn ui_decl_expr(&mut self, env: &mut Env, e: &Expr, defers: &mut Vec<Expr>) -> Result<Value, RtError> {
+        if let Expr::Call { callee, args, .. } = e {
+            if let Expr::Ident { name, .. } = &**callee {
+                let widget: &str = name;
+                let is_widget = matches!(widget,
+                    "Window" | "Text" | "Input" | "Button" | "List" | "Panel"
+                    | "Row" | "Column" | "TextInput" | "ListItem" | "Dialog" | "Image");
+                if is_widget {
+                    // 求值非闭包实参(字符串/数字等), 闭包(子块/回调)单独递归
+                    let mut vals: Vec<Value> = Vec::new();
+                    for a in args {
+                        if matches!(&a.expr, Expr::Closure { .. }) { continue; }
+                        vals.push(self.eval(env, &a.expr)?);
+                    }
+                    self.ui_handles += 1;
+                    let h = self.ui_handles;
+                    let bind: Option<String> = match widget {
+                        // Input(placeholder, "全局名") / List("全局名"): 具名 @global 句柄注入
+                        "Input" => vals.get(1).and_then(|v| match v { Value::Str(s) => Some(s.to_string()), _ => None }),
+                        "List" => vals.first().and_then(|v| match v { Value::Str(s) => Some(s.to_string()), _ => None }),
+                        _ => None,
+                    };
+                    if let Some(g) = bind {
+                        if self.globals.contains_key(&g) {
+                            self.globals.insert(g, Value::Int(h));
+                        }
+                    }
+                    if widget == "Text" {
+                        if let Some(t) = vals.first() {
+                            self.ui_texts.insert(h, t.display());
+                        }
+                    }
+                    // Window 的尾随块 = 子控件作用域(递归声明式遍历; 末位子控件会被提升为块 tail)
+                    if widget == "Window" {
+                        for a in args {
+                            if let Expr::Closure { body, .. } = &a.expr {
+                                if let Expr::Block(cb) = &**body {
+                                    self.ui_decl_stmts(env, &cb.stmts, defers)?;
+                                    if let Some(t) = &cb.tail {
+                                        let _ = self.ui_decl_expr(env, t, defers)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Value::Int(h));
+                }
+            }
+        }
+        self.eval(env, e)
     }
 
     /// Execute a block's statements; returns the control flow and the
@@ -1374,9 +1451,15 @@ impl Interp {
                 Ok(Value::Unit)
             }
             Expr::UiOp { block, .. } => {
+                // SD-16 无头 UI: 声明式遍历 — Window 尾随块为子控件作用域(与发射器同构),
+                // 否则闭包体内控件永不执行, @global 句柄注入失效
                 env.push();
                 let mut d = Vec::new();
-                let r = self.exec_block(env, block, &mut d);
+                let r = self.ui_decl_stmts(env, &block.stmts, &mut d);
+                if let Some(t) = &block.tail {
+                    // 单语句块: 尾表达式即控件构造(parse_block 把末位 Expr 提升为 tail)
+                    let _ = self.ui_decl_expr(env, t, &mut d)?;
+                }
                 env.pop();
                 let _ = self.run_defers(env, &mut d);
                 let _ = r;
@@ -1808,9 +1891,39 @@ impl Interp {
                 std::thread::sleep(std::time::Duration::from_millis(ms.max(0) as u64));
                 Ok(Value::Unit)
             }
-            "window_new" | "label_new" | "button_new" | "set_text" | "get_text" | "button_onclick" | "ui_run" | "input_new" | "listbox_new" | "listbox_add" | "listbox_clear" | "listbox_selected" => {
-                Err(RtError::msg("UI 内建仅原生构建支持(aine build); 解释执行请使用编译产物"))
+            // SD-16: UI 原语内建 — 解释执行为无头同构模型(编译产物=真窗口; AINE_UI_HEADLESS=1 同无头)
+            "get_text" => {
+                let h = match args.first() { Some(Value::Int(i)) => *i, _ => 0 };
+                Ok(Value::Str(self.ui_texts.get(&h).cloned().unwrap_or_default().into()))
             }
+            "set_text" => {
+                let h = match args.first() { Some(Value::Int(i)) => *i, _ => 0 };
+                let s = args.get(1).map(|v| v.display()).unwrap_or_default();
+                if h > 0 { self.ui_texts.insert(h, s); }
+                Ok(Value::Unit)
+            }
+            "listbox_add" => {
+                let h = match args.first() { Some(Value::Int(i)) => *i, _ => 0 };
+                let s = args.get(1).map(|v| v.display()).unwrap_or_default();
+                if h > 0 { self.ui_lists.entry(h).or_insert_with(|| (Vec::new(), -1)).0.push(s); }
+                Ok(Value::Unit)
+            }
+            "listbox_clear" => {
+                let h = match args.first() { Some(Value::Int(i)) => *i, _ => 0 };
+                if h > 0 {
+                    if let Some(e) = self.ui_lists.get_mut(&h) { e.0.clear(); e.1 = -1; }
+                }
+                Ok(Value::Unit)
+            }
+            "listbox_selected" => {
+                let h = match args.first() { Some(Value::Int(i)) => *i, _ => 0 };
+                Ok(Value::Int(self.ui_lists.get(&h).map(|e| e.1 as i64).unwrap_or(-1)))
+            }
+            "window_new" | "label_new" | "button_new" | "input_new" | "listbox_new" => {
+                self.ui_handles += 1;
+                Ok(Value::Int(self.ui_handles))
+            }
+            "button_onclick" | "ui_run" => Ok(Value::Unit),
             "json_encode" => {
                 let v = args.first().cloned().unwrap_or(Value::Unit);
                 match crate::json::encode(&v) {
@@ -2111,8 +2224,28 @@ impl Interp {
                 Ok(Value::Option { some: true, value: Box::new(v) })
             }
             "None" => Ok(Value::Option { some: false, value: Box::new(Value::Unit) }),
-            "Column" | "Row" | "Text" | "Button" | "TextInput" | "List" | "ListItem" | "Window"
-            | "Dialog" | "Image" => Ok(Value::Nil),
+            // SD-16 无头: 控件调用分配句柄; Input 第二参 / List 第一参为具名 @global 时注入句柄
+            "Window" | "Text" | "Input" | "Button" | "List" | "Panel" | "Row" | "Column"
+            | "TextInput" | "ListItem" | "Dialog" | "Image" => {
+                self.ui_handles += 1;
+                let h = self.ui_handles;
+                let bind: Option<String> = match name {
+                    "Input" => match args.get(1) { Some(Value::Str(s)) => Some(s.to_string()), _ => None },
+                    "List" => match args.first() { Some(Value::Str(s)) => Some(s.to_string()), _ => None },
+                    _ => None,
+                };
+                if let Some(g) = bind {
+                    if self.globals.contains_key(&g) {
+                        self.globals.insert(g, Value::Int(h));
+                    }
+                }
+                if name == "Text" {
+                    if let Some(t) = args.first() {
+                        self.ui_texts.insert(h, t.display());
+                    }
+                }
+                Ok(Value::Int(h))
+            }
             "db" => Ok(Value::Nil),
             _ => {
                 if let Some((ty, arity)) = self.variants.get(name).cloned() {

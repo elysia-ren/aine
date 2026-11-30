@@ -17,7 +17,7 @@ Aine_Std_Lib_Reference.md[SL6L]: F:Standard library reference for builtin functi
 Aine_Type_System.md[SC5S]: F:Documents the type system: primitives, containers, Option/Result, and annotations | R:- | A:- | S:-
 Aine_UI_Guide.md[SC4S]: F:User guide for the declarative ui{} surface and widget set | R:- | A:- | S:-
 Aine_自举路线图.md[SM6M]: F:Bootstrap roadmap tracking the M1-M6 self-hosting milestones | R:- | A:- | S:-
-Aine_设计决策登记簿.md[SB8M]: F:The canonical design decision registry: D-numbered decisions and SD-1..SD-15 semantic rulings with evidence and status | R:code:docs/audit/05-语义定稿补遗.md | A:- | S:Every semantic ruling lands here first and is append-only; the frozen spec body never carries rulings (M-5 three-object split)
+Aine_设计决策登记簿.md[SB8M]: F:The canonical design decision registry: D-numbered decisions and SD-1..SD-16 semantic rulings with evidence and status | R:code:docs/audit/05-语义定稿补遗.md | A:- | S:Every semantic ruling lands here first and is append-only; SD-16 UI dual-mode added 2026-11-30; the frozen spec body never carries rulings (M-5 three-object split)
 Aine_语法优化清单.md[SB3T]: F:Backlog list of proposed syntax optimizations | R:- | A:- | S:-
 The_Aine_Book.md[SL5L]: F:The Aine Book tutorial, chapters 1-15 through SQLite/HTTP, with runnable examples | R:code:Aine_Language_Reference.md | A:- | S:-
 alee_body_block.txt[XV2T]: F:Root-level scratch extract of the alee.aine match-arm body emission block from the W53 SReturn flattening round | R:code:flowc/examples/alee.aine | A:- | S:Root-level W53 scratch extract; not a build input
@@ -45,14 +45,14 @@ tests.aine[TB5L]: F:Lexical acceptance test suite (M2a port) mirroring the Rust 
 
 ===/<repository>/docs/===
 Aine_语言规范.html[SB6L]: F:HTML presentation of the S1.3 language specification with maturity color coding | R:code:docs/audit/01-语义规则总表.md | A:- | S:-
-GRAMMAR.ebnf[SM6S]: F:Machine-checkable EBNF grammar asset (P0-3 deliverable A4) derived from both parsers | R:code:flowc/conformance/parse_diff.sh | A:- | S:The dual-parser tree diff (parse_diff.sh) is the verdict mechanism; behavior semantics follow the M-5 differential
+GRAMMAR.ebnf[SM6S]: F:Machine-checkable EBNF grammar asset (P0-3 deliverable A4) derived from both parsers | R:code:flowc/conformance/parse_diff.sh | A:- | S:UiDef/UiStmt/UiExpr comments updated for SD-16 (statement-level widget blocks implemented); the dual-parser tree diff is the verdict mechanism
 
 ===/<repository>/docs/audit/===
 00-语言设计全景图.md[SG5S]: F:Nine-domain design panorama with the promise-to-implementation evidence matrix and initial findings | R:code:docs/audit/01-语义规则总表.md | A:- | S:-
-01-语义规则总表.md[SG8L]: F:The semantic rules ledger: ~70 rules across 9 domains with 9-field closure, maturity ratings, and meta-rules M1-M6 | R:code:docs/audit/05-语义定稿补遗.md | A:- | S:SD rulings land as governing-domain entries here; M-4 (registry-conflict resolution) and its four-element abolition process live in section 0
-02-问题与风险清单.md[SG7M]: F:Problem ledger W1-W54 and structural-risk register R1-R05 with disposition status | R:code:docs/audit/01-语义规则总表.md | A:- | S:-
+01-语义规则总表.md[SG8L]: F:The semantic rules ledger: ~70 rules across 9 domains with 9-field closure, maturity ratings, and meta-rules M1-M6 | R:code:docs/audit/05-语义定稿补遗.md | A:- | S:Domain F now carries the SD-16 governing entry (UI dual-mode, statement-level implemented); M-4 and its abolition process live in section 0
+02-问题与风险清单.md[SG7M]: F:Problem ledger W1-W54 and structural-risk register R1-R05 with disposition status | R:code:docs/audit/01-语义规则总表.md | A:- | S:W54-d closed 2026-11-30 (differential 68/125); remaining W54 items are M7-R2 registrated (item-level ui components)
 03-验证基准.md[SQ4T]: F:Verification baseline: differential infrastructure inventory and corpus-gap register | R:code:flowc/conformance/parse_diff.sh | A:- | S:-
-05-语义定稿补遗.md[SM8S]: F:Full text of SD-1..SD-15 semantic rulings including the 2026-11-29 user-ratified trio | R:code:Aine_设计决策登记簿.md | A:- | S:SD-13 omission-means-default / SD-14 annotation-means-contract / SD-15 wrapper-strictness were ratified 2026-11-29 and are implemented on both paths
+05-语义定稿补遗.md[SM8S]: F:Full text of SD-1..SD-16 semantic rulings including the 2026-11-29 user-ratified trio and SD-16 UI dual-mode | R:code:Aine_设计决策登记簿.md | A:- | S:SD-16 (M7-R1): headless interp vs real-window compiled semantics with identical handle injection and primitives; includes the block-tail-lift traversal rule
 06-外部审读核查.md[SQ4T]: F:Verification record of the external (DeepSeek) spec review: all 20 claims checked dual-path, 10 confirmed | R:code:docs/audit/02-问题与风险清单.md | A:- | S:-
 07-专项审计核查.md[SQ4T]: F:Verification record of the second specialized audit: all 7 P0 claims confirmed and fixed | R:code:docs/audit/02-问题与风险清单.md | A:- | S:-
 
@@ -63,7 +63,7 @@ GRAMMAR.ebnf[SM6S]: F:Machine-checkable EBNF grammar asset (P0-3 deliverable A4)
 .gitignore[XV3T]: F:flowc-level ignore list covering target dirs, generated C, and tool outputs | R:- | A:- | S:*.c/*.exe hide transpiler output from git
 Aine_Std_Lib_Reference.md[SL6L]: F:flowc-local copy of the standard library reference | R:code:Aine_Std_Lib_Reference.md | A:- | S:Byte-identical duplicate of the root-level file (same content hash)
 Cargo.toml[XV4T]: F:Crate manifest for the aine binary and library (lexer/parser/resolve/typeck/interp/IDE) | R:- | A:- | S:-
-IMPLEMENTATION_LOG.md[SO6L]: F:Session-by-session implementation log recording every campaign, commit, and regression gate | R:code:docs/audit/02-问题与风险清单.md | A:- | S:-
+IMPLEMENTATION_LOG.md[SO6L]: F:Session-by-session implementation log recording every campaign, commit, and regression gate | R:code:docs/audit/02-问题与风险清单.md | A:- | S:M7-R1 section (2026-11-30) records the SD-16 UI runtime: layout-cursor and GetClientRect naming fixes found in live-window testing
 fnret_test.aine[TQ2T]: F:Fn return semantics probe (root fixture) | R:- | A:- | S:-
 mk_probe2.aine[TQ2T]: F:W47 minimal repro generator (push temp lifetime in statement expressions) | R:- | A:- | S:-
 models.example.toml[XV3T]: F:Template for models.toml (LLM vendor API keys; real file gitignored) | R:- | A:- | S:Never commit real models.toml
@@ -101,7 +101,7 @@ conf_modules.aine[TQ4T]: F:Module resolution conformance corpus using confmod_he
 conf_types.aine[TQ5S]: F:Type system conformance corpus (annotations, numeric storage adaptation) | R:code:flowc/conformance/parse_diff.sh | A:- | S:-
 conf_values.aine[TQ5S]: F:Value semantics conformance corpus (assignment copy, container aliasing) | R:code:flowc/conformance/parse_diff.sh | A:- | S:-
 confmod_helper.aine[TQ3T]: F:Shared helper module consumed by conf_modules.aine for module-resolution testing | R:code:flowc/conformance/conf_modules.aine | A:- | S:-
-rust_diff.py[XQ5T]: F:Rust-backend differential driver: emits each corpus via aine rust, compiles with rustc, byte-diffs against the host interpreter | R:code:flowc/src/rust_emit.rs | A:- | S:Hard-gates on host typeck pass and rustc links with a 16MB stack; CRLF-normalized diff
+rust_diff.py[XQ5T]: F:Rust-backend differential driver: emits each corpus via aine rust, compiles with rustc, byte-diffs against the host interpreter | R:code:flowc/src/rust_emit.rs | A:- | S:Injects AINE_UI_HEADLESS=1 into every run (SD-16 headless mode for UI corpora); differential 68/125; hard-gates on host typeck and a 16MB stack
 
 ===/<repository>/flowc/docs/===
 AINE_IDE_ARCH.md[SI7L]: F:Frozen IDE architecture v3.6: Tooling Protocol, compiler-as-sole-truth, AI DiffSet-only principle, D2D/Scintilla rendering | R:code:flowc/docs/protocol/README.md | A:- | S:AI never writes the workspace directly; it only proposes DiffSets over the Tooling Protocol
@@ -259,24 +259,24 @@ main.aine[TB2T]: F:myapp packaged-app demo main | R:code:flowc/examples/myapp/ai
 ast.rs[CB7M]: F:Host AST definitions: statements, expressions, patterns, types, and item variants shared by all front-end stages | R:code:flowc/src/parser.rs | A:- | S:Stmt::Return carries Option<Box<Expr>>: the host parser keeps None for bare returns while the bootstrap flattens with an EStr sentinel; parse_diff pat_norm absorbs the dual form
 ast_dump.rs[SC7L]: F:Canonical S-expression AST dumper behind the `aine ast` subcommand | R:code:flowc/examples/astdump.aine | A:- | S:Output must byte-match bootstrap astdump.aine (parse_diff, P0-3); pat_norm absorbs Some(x)-arm and bootstrap representation diffs
 bench.rs[XO4M]: F:Bench subcommand: project-level performance profiling | R:- | A:- | S:-
-conformance_tests.rs[TQ4S]: F:Cargo-hosted conformance tests running the conf_* corpora through the full pipeline | R:code:flowc/conformance/conf_language.aine | A:- | S:-
+conformance_tests.rs[TQ4S]: F:Cargo-hosted conformance tests: conf_* corpora, negative diagnostics, and the SD-16 emit smoke test | R:code:flowc/conformance/conf_language.aine | A:- | S:rust_emit_uiwidgets_ui_runtime asserts widget constructors, global handle injection, __cb_on_add wrapper and __ui_run in generated code
 debugger.rs[XO3T]: F:Debugger support module for the IDE | R:- | A:- | S:-
 diagnostics.rs[SO7M]: F:Diagnostic code registry (F1 lexer/P2 parser/N3 names/T3 types) and the rustc-style text renderer | R:code:flowc/src/typeck.rs | A:- | S:T3015/T3016 added for SD-13/14; render() follows design-doc s57 blocks with cause and suggestion
 fmt.rs[XQ6L]: F:Source formatter (aine fmt): token-preserving pretty printer | R:code:flowc/src/ast.rs | A:- | S:-
 hir.rs[CB6M]: F:HIR item definitions and resolution-aware lowering helpers | R:code:flowc/src/resolve.rs | A:- | S:HirItem::Enum carries variant payload types (added for SD-10 pattern-binding propagation)
 http.rs[IN3T]: F:http_request builtin implementation over the network stack | R:code:flowc/src/interp.rs | A:- | S:-
-interp.rs[RB9L]: F:The reference tree-walking interpreter (M-5 ground truth): eval, control flow, containers, closures, builtins, and the UI runtime bridge | R:code:flowc/src/typeck.rs | A:- | S:SD-13 fall-through default via default_value_of (tail_val preserved when non-Unit); defer LIFO on all exits (D13); f-string splitting via parse_expression_str (eval_fmt); builtin dispatch in call_named_value; runs on a 512MB-stack thread
-interp_tests.rs[TB6L]: F:Cargo-hosted interpreter tests (180 assertions across language and std behavior) | R:code:flowc/src/interp.rs | A:- | S:-
+interp.rs[RB9L]: F:The reference tree-walking interpreter (M-5 ground truth): eval, control flow, containers, closures, builtins, and the SD-16 headless UI model | R:code:flowc/src/typeck.rs | A:- | S:ui_decl_stmts/ui_decl_expr walk widget blocks declaratively (stmts+tail; Window trailing block recursed) assigning handles and injecting into named @globals; UI primitives are a headless model (ui_texts/ui_lists) — semantics match the compiled real-window mode; SD-13 fall-through default preserves non-Unit tail_val; defer LIFO on all exits
+interp_tests.rs[TB6L]: F:Cargo-hosted interpreter tests (183 assertions across language, std, and SD-16 headless UI behavior) | R:code:flowc/src/interp.rs | A:- | S:ui_headless_handles_bind_globals mirrors uiwidgets (handles land in @globals); ui_headless_primitive_roundtrip covers get/set_text and listbox add/selected/clear
 json.rs[KB6L]: F:JSON encode/decode over the host Value model (escape table, recursive descent parser) | R:code:flowc/src/interp.rs | A:- | S:decode maps null to Option{some:false} (displays as None)
 lexer.rs[CD7L]: F:Host lexer producing the Token stream with kind/text/line and diagnostics | R:code:flowc/src/ast.rs | A:- | S:Tokens carry line numbers (W48); scientific-notation literals scanned since W48
 lib.rs[CS6S]: F:Crate root re-exporting the pipeline stages for the binary, IDE, and external consumers | R:- | A:- | S:TypeChecker/interp/rust_emit re-exported here are the IDE and MCP consumption surface
 lsp.rs[IG8L]: F:LSP server (aine lsp) plus in-process ide_check used by the IDE for diagnostics | R:code:flowc/src/typeck.rs | A:- | S:ide_check instantiates TypeChecker directly, bypassing the CLI gate
 main.rs[EB8L]: F:CLI dispatch: lex/parse/ast/check/run/build/rust/typeck/lsp/bench/test subcommands and the diagnostic renderer | R:code:flowc/src/interp.rs | A:- | S:run/check/rust hard-gate on resolve+typeck errors (W54-h); build drives the selfhost transpiler WITHOUT a typeck gate
-parser.rs[DB9L]: F:Pratt parser (1749 lines) producing the host AST: binding-power table, trailing commas, block tails as expressions | R:code:flowc/src/ast.rs | A:- | S:The bootstrap mirror (alparse) flattens SReturn with an EStr sentinel while this parser keeps Return(None); parse_diff pat_norm absorbs the dual form
+parser.rs[DB9L]: F:Pratt parser (1750 lines) producing the host AST: binding-power table, trailing commas, block tails as expressions | R:code:flowc/src/ast.rs | A:- | S:parse_ui sets is_state for @state let as well as @state var (G2.0); block tails lift the last expression out of stmts — UI walkers must cover both; parse_diff pat_norm absorbs the bootstrap dual form
 parser_tests.rs[TB5M]: F:Cargo-hosted parser tests covering syntax acceptance and rejection | R:code:flowc/src/parser.rs | A:- | S:-
 profile.rs[XO3T]: F:Profile subcommand support (phase timing/statistics) | R:- | A:- | S:-
 resolve.rs[DB8L]: F:Name resolution producing the Resolution (bindings map) and HIR consumed by typeck | R:code:flowc/src/hir.rs | A:- | S:Module inlining via load_source text-expansion happens before this stage (W52 lesson: inlined blocks may carry module declarations)
-rust_emit.rs[DB9L]: F:D16 primary delivery backend: the Rust emitter translating the host AST to rustc-compilable sources with the PRELUDE runtime | R:code:flowc/src/typeck.rs | A:- | S:Value-semantics clone rules (is_fresh_expr aliasing rule), statement-position container mutations, __Val dynamic model for heterogeneous maps, tag contract 4-segment concat, differential 67/125 (2f2c82d + SD rounds)
+rust_emit.rs[DB9L]: F:D16 primary delivery backend: the Rust emitter translating the host AST to rustc-compilable sources with the PRELUDE runtime incl. the SD-16 Win32 UI layer | R:code:flowc/src/typeck.rs | A:- | S:PRELUDE __ui_* runtime (pure std, #[link user32/gdi32]) drives real windows with WM_COMMAND callback dispatch; ui_block_expr emits widget constructors, *__g_X() handle injection, __cb_<name> wrappers and __ui_run; differential 68/125 (W54-d closed); value-semantics clone rules and __Val dynamic model unchanged
 token.rs[CB6M]: F:Token structure and kind definitions shared by lexer/parser/tests | R:code:flowc/src/lexer.rs | A:- | S:-
 typeck.rs[DB9L]: F:The semantic gate: TypeChecker with SD-10 pattern-binding propagation and SD-13/14/15 checks | R:code:flowc/src/hir.rs | A:- | S:run/check/rust all hard-gate on its errors (W54-h); new static checks must audit the 21k selfhost + awen corpora for hit-rates first
 valueal.rs[DB7L]: F:Value-flow VIR builder for IDE analysis (value provenance nodes) | R:code:flowc/src/ast.rs | A:- | S:-
@@ -1508,3 +1508,6 @@ deps.mak[FV2L]: F:Generated GCC make dependency rules for the Win32 build. | R:c
 makefile[OV2S]: F:GCC or Clang build script for the Win32 version of Scintilla. | R:code:flowc/vendor/scintilla/win32/ScintillaWin.cxx | A:build | S:-
 nmdeps.mak[FV2L]: F:Generated nmake dependency rules mirroring deps.mak for MSVC builds. | R:code:flowc/vendor/scintilla/win32/DepGen.py | A:deps | S:-
 scintilla.mak[OV2S]: F:nmake build script for Scintilla.dll with MSVC. | R:code:flowc/vendor/scintilla/win32/Scintilla.vcxproj | A:build_msvc | S:-
+
+===/<repository>/.zcode/plans/===
+plan-sess_a0752de5-6785-49df-ad43-ffa841edc914.md[XE1T]: F:Session plan artifact for the M7-R1 UI-runtime round recorded by the coding agent. | R:code:flowc/IMPLEMENTATION_LOG.md | A:session_plan | S:Tool-internal state; not a project source file.

@@ -151,4 +151,29 @@ fn main() {
         assert!(!ty_is_copy(&crate::typeck::Ty::Vec(Box::new(crate::typeck::Ty::I32))));
         assert_eq!(size_class(&crate::typeck::Ty::I32), SizeClass::Cheap);
     }
+
+    // ---- SD-16: ui{} 发射冒烟 — 控件构造/句柄注入/回调包装进产物 ----
+
+    #[test]
+    fn rust_emit_uiwidgets_ui_runtime() {
+        let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "examples", "uiwidgets.aine"].iter().collect();
+        let src = std::fs::read_to_string(&path).unwrap();
+        let lexed = Lexer::new(&src).lex();
+        let parsed = Parser::new(&lexed.tokens, "uiwidgets.aine").parse_program();
+        let program = parsed.program.unwrap();
+        let gen = crate::rust_emit::emit_program(&program);
+        assert!(gen.contains("__ui_window_new"), "缺 Window 构造");
+        assert!(gen.contains("__ui_input_new"), "缺 Input 构造");
+        assert!(gen.contains("__ui_listbox_new"), "缺 List 构造");
+        assert!(gen.contains("__ui_text_new"), "缺 Text 构造");
+        assert!(gen.contains("__ui_get_text"), "缺 get_text 映射");
+        assert!(gen.contains("__ui_listbox_add"), "缺 listbox_add 映射");
+        // 句柄注入: Input 第二参 / List 首参 = 具名 @global
+        assert!(gen.contains("*__g_entry() = __ui_input_new"), "entry 句柄注入");
+        assert!(gen.contains("*__g_list() = __ui_listbox_new"), "list 句柄注入");
+        // 回调包装 + 登记 + 运行
+        assert!(gen.contains("extern \"C\" fn __cb_on_add()"), "缺 __cb_on_add 包装");
+        assert!(gen.contains("__ui_on(\"on_add\", __cb_on_add);"), "缺回调登记");
+        assert!(gen.contains("__ui_run();"), "缺 __ui_run");
+    }
 }
