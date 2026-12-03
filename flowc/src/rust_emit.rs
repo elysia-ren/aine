@@ -425,10 +425,15 @@ extern "system" {
     fn PostQuitMessage(code: i32);
     fn DefWindowProcW(h: isize, m: u32, w: usize, l: isize) -> isize;
     fn GetClientRect(h: isize, r: *mut __RectW) -> i32;
+    fn DestroyWindow(h: isize) -> i32;
+    fn PostMessageW(h: isize, m: u32, w: usize, l: isize) -> i32;
+    fn GetWindowLongPtrW(h: isize, idx: i32) -> isize;
+    fn SetWindowLongPtrW(h: isize, idx: i32, v: isize) -> isize;
 }
 #[link(name = "gdi32")]
 extern "system" {
     fn GetStockObject(i: i32) -> isize;
+    fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strikeout: u32, charset: u32, out_prec: u32, clip_prec: u32, quality: u32, pitch: u32, face: *const u16) -> isize;
 }
 
 fn __wstr(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
@@ -439,7 +444,8 @@ const __UIK_INPUT: u8 = 2;
 const __UIK_BUTTON: u8 = 3;
 const __UIK_LIST: u8 = 4;
 
-struct __UiWidget { kind: u8, hwnd: isize, cb: String, items: Vec<String>, sel: i32, y: i32, cw: i32, text: String }
+struct __UiWidget { kind: u8, hwnd: isize, cb: String, items: Vec<String>, sel: i32, y: i32, cw: i32, text: String,
+    cb_fn: usize, cap: Option<Box<dyn std::any::Any + Send>>, comp: String, bind_field: String }
 static __UI_WS: std::sync::OnceLock<std::sync::Mutex<Vec<__UiWidget>>> = std::sync::OnceLock::new();
 fn __ui_ws() -> std::sync::MutexGuard<'static, Vec<__UiWidget>> {
     __UI_WS.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock().unwrap()
@@ -453,24 +459,129 @@ fn __ui_headless() -> bool {
     *__UI_HEADLESS.get_or_init(|| std::env::var("AINE_UI_HEADLESS").map(|v| v != "0").unwrap_or(false))
 }
 
+// ---- SD-16b: 项级组件运行时(状态/重渲染/bind 同步/捕获/行布局) ----
+static __UI_ROOT_HWND: std::sync::OnceLock<std::sync::Mutex<isize>> = std::sync::OnceLock::new();
+static __UI_ROOT_WIN: std::sync::OnceLock<std::sync::Mutex<isize>> = std::sync::OnceLock::new();
+fn __ui_root_hwnd() -> isize { *__UI_ROOT_HWND.get_or_init(|| std::sync::Mutex::new(0)).lock().unwrap() }
+fn __ui_set_root(h: i64) {
+    // 双记: 句柄(注册表 1-based, 布局/取值空间) + Win32 hwnd(消息投递空间)
+    *__UI_ROOT_HWND.get_or_init(|| std::sync::Mutex::new(0)).lock().unwrap() = h as isize;
+    let win = { let ws = __ui_ws(); ws.get((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)).map(|w| w.hwnd).unwrap_or(0) };
+    *__UI_ROOT_WIN.get_or_init(|| std::sync::Mutex::new(0)).lock().unwrap() = win;
+}
+static __UI_RENDER_FN: std::sync::OnceLock<std::sync::Mutex<usize>> = std::sync::OnceLock::new();
+static __UI_BINDVALS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String), String>>> = std::sync::OnceLock::new();
+static __UI_ROWCTX: std::sync::OnceLock<std::sync::Mutex<Option<(isize, i32, i32, i32)>>> = std::sync::OnceLock::new(); // (parent, x, y, max_h)
+static __UI_FONTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i32, isize>>> = std::sync::OnceLock::new();
+
+fn __ui_root() -> i64 { __ui_root_hwnd() as i64 }
+fn __ui_set_render(f: extern "C" fn()) { *__UI_RENDER_FN.get_or_init(|| std::sync::Mutex::new(0)).lock().unwrap() = f as usize; }
+
+fn __ui_bind(h: i64, comp: &str, field: &str) {
+    let mut ws = __ui_ws();
+    if let Some(wd) = ws.get_mut((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        wd.comp = comp.to_string();
+        wd.bind_field = field.to_string();
+    }
+}
+fn __ui_set_cb(h: i64, f: usize, cap: Option<Box<dyn std::any::Any + Send>>) {
+    let mut ws = __ui_ws();
+    if let Some(wd) = ws.get_mut((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+        wd.cb_fn = f;
+        wd.cap = cap;
+    }
+}
+fn __ui_bindvals_drain(comp: &str) -> Vec<(String, String)> {
+    let mut m = __UI_BINDVALS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap();
+    let keys: Vec<(String, String)> = m.keys().filter(|(c, _)| c == comp).cloned().collect();
+    keys.into_iter().map(|(c, f)| { let v = m.remove(&(c.clone(), f.clone())).unwrap_or_default(); (f, v) }).collect()
+}
+fn __ui_set_font_h(h: i64, px: i64) {
+    if __ui_headless() { return; }
+    let ws = __ui_ws();
+    let hwnd = match ws.get((h.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) { Some(w) => w.hwnd, None => return };
+    drop(ws);
+    if hwnd == 0 { return; }
+    let mut fonts = __UI_FONTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap();
+    let f = *fonts.entry(px as i32).or_insert_with(|| unsafe {
+        CreateFontW(-px as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, __wstr("Segoe UI\0").as_ptr())
+    });
+    drop(fonts);
+    unsafe { SendMessageW(hwnd, 0x0030, f as usize, 1); } // WM_SETFONT
+}
+// 行布局: begin 记录 (parent, x, y); 子控件按类定宽横排; end 把父窗口 y 推进到行底
+fn __ui_row_begin(parent: i64) {
+    let py = { let ws = __ui_ws(); ws.get((parent.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)).map(|w| w.y).unwrap_or(8) };
+    *__UI_ROWCTX.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = Some((parent as isize, 16, py, 0));
+}
+fn __ui_row_end() {
+    let row = __UI_ROWCTX.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap().take();
+    if let Some((parent, _x, y, max_h)) = row {
+        let mut ws = __ui_ws();
+        if let Some(p) = ws.get_mut((parent.max(1) as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+            p.y = y + max_h + 8;
+        }
+    }
+}
+
+fn __ui_rebuild() {
+    // 毁掉根窗口全部子控件(index >= 1), 截断注册表(连带释放捕获 Box), 重跑渲染 thunk
+    let root = __ui_root_hwnd();
+    let mut ws = __ui_ws();
+    let stale: Vec<isize> = ws.iter().skip(1).map(|w| w.hwnd).collect();
+    ws.truncate(1);
+    drop(ws);
+    if !__ui_headless() {
+        for h in stale { if h != 0 { unsafe { DestroyWindow(h); } } }
+    }
+    let f = *__UI_RENDER_FN.get_or_init(|| std::sync::Mutex::new(0)).lock().unwrap();
+    if f != 0 {
+        let f: extern "C" fn() = unsafe { std::mem::transmute(f) };
+        f();
+    }
+    let _ = root;
+}
+
 extern "system" fn __ui_wndproc(h: isize, m: u32, w: usize, l: isize) -> isize {
     const WM_DESTROY: u32 = 0x0002;
     const WM_COMMAND: u32 = 0x0111;
+    const WM_USER_REBUILD: u32 = 0x0400 + 7;
     if m == WM_DESTROY { unsafe { PostQuitMessage(0); } return 0; }
+    if m == WM_USER_REBUILD { __ui_rebuild(); return 0; }
     if m == WM_COMMAND && (w >> 16) == 0 {
-        // l = 控件 hwnd; 找到按钮 -> 回调名 -> 调用(锁先释放防重入死锁)
-        let cb = {
-            let widgets = __ui_ws();
-            widgets.iter()
-                .filter(|wd| wd.kind == __UIK_BUTTON && wd.hwnd == l && !wd.cb.is_empty())
-                .map(|wd| wd.cb.clone())
-                .next()
+        // bind 同步: 所有已登记 bind 的 EDIT 文本 → bindvals(回调体序言 drain 到状态)
+        {
+            let mut ws = __ui_ws();
+            let mut binds: Vec<(isize, String, String)> = Vec::new();
+            for wd in ws.iter() {
+                if wd.kind == __UIK_INPUT && wd.hwnd != 0 && !wd.bind_field.is_empty() {
+                    binds.push((wd.hwnd, wd.comp.clone(), wd.bind_field.clone()));
+                }
+            }
+            drop(ws);
+            let mut m2 = __UI_BINDVALS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap();
+            for (bh, comp, field) in binds {
+                let mut buf = [0u16; 1024];
+                let n = unsafe { GetWindowTextW(bh, buf.as_mut_ptr(), 1024) };
+                m2.insert((comp, field), String::from_utf16_lossy(&buf[..n.max(0) as usize]));
+            }
+        }
+        // 派发: 先 M7-R2 hwnd->cb_fn(带捕获), 再 M7-R1 名称注册表(锁先释放防重入)
+        let disp = {
+            let mut widgets = __ui_ws();
+            widgets.iter_mut().find(|wd| wd.kind == __UIK_BUTTON && wd.hwnd == l).map(|wd| (wd.cb_fn, wd.cb.clone(), wd.cap.take()))
         };
-        if let Some(name) = cb {
-            let faddr = __ui_cbs().iter().find(|(n, _)| *n == name).map(|(_, a)| *a);
-            if let Some(a) = faddr {
-                let f: extern "C" fn() = unsafe { std::mem::transmute(a) };
-                f();
+        if let Some((faddr, name, cap)) = disp {
+            if faddr != 0 {
+                let raw = cap.map(|b| Box::into_raw(b) as *mut u8 as usize).unwrap_or(0);
+                let f: extern "C" fn(usize) = unsafe { std::mem::transmute(faddr) };
+                f(raw);
+            } else if !name.is_empty() {
+                let fa = __ui_cbs().iter().find(|(n, _)| *n == name).map(|(_, a)| *a);
+                if let Some(a) = fa {
+                    let f: extern "C" fn() = unsafe { std::mem::transmute(a) };
+                    f();
+                }
             }
         }
     }
@@ -506,8 +617,14 @@ fn __ui_window_new(title: &str, w: i64, h: i64) -> i64 {
         }
     }
     let mut ws = __ui_ws();
-    ws.push(__UiWidget { kind: __UIK_WINDOW, hwnd, cb: String::new(), items: Vec::new(), sel: -1, y: 8, cw, text: title.to_string() });
+    ws.push(__UiWidget { kind: __UIK_WINDOW, hwnd, cb: String::new(), items: Vec::new(), sel: -1, y: 8, cw, text: title.to_string(),
+        cb_fn: 0, cap: None, comp: String::new(), bind_field: String::new() });
     ws.len() as i64
+}
+
+// 行内控件默认宽(按类): 行布局时 x 游标推进用
+fn __ui_row_width(kind: u8) -> i32 {
+    match kind { __UIK_TEXT => 200, __UIK_INPUT => 180, __UIK_BUTTON => 120, _ => 240 }
 }
 
 fn __ui_add_child(kind: u8, parent: i64, cb: String, h: i32) -> i64 {
@@ -517,9 +634,16 @@ fn __ui_add_child(kind: u8, parent: i64, cb: String, h: i32) -> i64 {
         Some(p) => (p.hwnd, p.y, p.cw),
         None => (0, 8, 0),
     };
-    let x = 16i32;
-    let w = (pcw - 32).max(80);
-    let y = py;
+    // 行布局模式: x 游标横排 + 类定宽; 否则纵向流(父宽铺满)
+    let row = *__UI_ROWCTX.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap();
+    let (x, w, y) = match row {
+        // 句柄空间比较: row ctx 存的 parent 是调用方传入的注册表句柄(非 Win32 hwnd)
+        Some((rp, rx, ry, _mh)) if rp == parent as isize => {
+            let rw = __ui_row_width(kind);
+            (rx, rw, ry)
+        }
+        _ => (16i32, (pcw - 32).max(80), py),
+    };
     let headless = __ui_headless();
     let mut hwnd: isize = 0;
     if !headless && phwnd != 0 {
@@ -539,9 +663,13 @@ fn __ui_add_child(kind: u8, parent: i64, cb: String, h: i32) -> i64 {
             SendMessageW(hwnd, 0x0030, GetStockObject(17) as usize, 1); // WM_SETFONT DEFAULT_GUI_FONT
         }
     }
-    // 推进父窗口的纵向游标(子控件自顶向下依次排列)
-    if let Some(p) = ws.get_mut(pidx) { p.y = y + h + 8; }
-    ws.push(__UiWidget { kind, hwnd, cb, items: Vec::new(), sel: -1, y: 8, cw: 0, text: String::new() });
+    if let Some((rp, rx, ry, mh)) = row {
+        if rp == parent as isize {
+            *__UI_ROWCTX.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap() = Some((rp, rx + w + 8, ry, mh.max(h)));
+        } else if let Some(p) = ws.get_mut(pidx) { p.y = y + h + 8; }
+    } else if let Some(p) = ws.get_mut(pidx) { p.y = y + h + 8; }
+    ws.push(__UiWidget { kind, hwnd, cb, items: Vec::new(), sel: -1, y: 8, cw: 0, text: String::new(),
+        cb_fn: 0, cap: None, comp: String::new(), bind_field: String::new() });
     ws.len() as i64
 }
 
@@ -559,6 +687,23 @@ fn __ui_text_new(parent: i64, text: &str) -> i64 {
 }
 
 fn __ui_input_new(parent: i64, _placeholder: &str) -> i64 { __ui_add_child(__UIK_INPUT, parent, String::new(), 28) }
+// SD-16b: TextInput(type = number) → ES_NUMBER 样式
+fn __ui_input_new_ex(parent: i64, _placeholder: &str, numeric: bool) -> i64 {
+    let hd = __ui_add_child(__UIK_INPUT, parent, String::new(), 28);
+    if numeric && !__ui_headless() {
+        // ES_NUMBER 需创建期样式 — 用 SetWindowLongPtrW 补挂 GWL_STYLE
+        let ws = __ui_ws();
+        if let Some(wd) = ws.get((hd as usize).checked_sub(1).unwrap_or(usize::MAX)) {
+            if wd.hwnd != 0 {
+                unsafe {
+                    let gw = GetWindowLongPtrW(wd.hwnd, -16); // GWL_STYLE
+                    SetWindowLongPtrW(wd.hwnd, -16, gw | 0x2000); // ES_NUMBER
+                }
+            }
+        }
+    }
+    hd
+}
 fn __ui_button_new(parent: i64, label: &str, cb: &str) -> i64 {
     let hd = __ui_add_child(__UIK_BUTTON, parent, cb.to_string(), 32);
     if !__ui_headless() {
@@ -643,6 +788,125 @@ fn __ui_on(name: &str, f: extern "C" fn()) {
     if !cbs.iter().any(|(n, _)| n == name) {
         cbs.push((name.to_string(), f as usize));
     }
+}
+
+// ===== SD-16b: db 内建模块(JSONL 行存储, 镜像解释器 call_db_method) =====
+// 路径语义与解释器 db_path() 一致: 恒 "account.db"
+fn __db_init(_p: &str) -> Result<(), String> {
+    match std::fs::OpenOptions::new().append(true).create(true).open("account.db") {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("db.insert: {}", e)),
+    }
+}
+fn __db_insert(table: &str, fields_json: &str) -> Result<(), String> {
+    let line = format!("{{\"__table\":\"{}\",{}}}\n", table, fields_json);
+    match std::fs::OpenOptions::new().append(true).create(true).open("account.db") {
+        Ok(mut f) => std::io::Write::write_all(&mut f, line.as_bytes())
+            .map_err(|e| format!("db.insert: {}", e)),
+        Err(e) => Err(format!("db.insert: {}", e)),
+    }
+}
+// 行扫描: "key":value 对(值带引号去引号), 镜像解释器 db_parse_row
+fn __db_parse_row(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let b = line.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        if b[i] != b'"' { i += 1; continue; }
+        let ks = i + 1;
+        let mut ke = ks;
+        while ke < n && b[ke] != b'"' { ke += 1; }
+        let key = line[ks..ke].to_string();
+        i = ke + 1;
+        while i < n && (b[i] == b' ' || b[i] == b':') { i += 1; }
+        let (vs, ve, adv) = if i < n && b[i] == b'"' {
+            let s0 = i + 1;
+            let mut j = s0;
+            while j < n && b[j] != b'"' { j += 1; }
+            (s0, j, j + 1 - i)
+        } else {
+            let s0 = i;
+            let mut j = i;
+            while j < n && b[j] != b',' && b[j] != b'}' { j += 1; }
+            (s0, j, j - i)
+        };
+        let val = line[vs..ve].to_string();
+        out.push((key, val));
+        i += adv;
+        while i < n && b[i] != b',' { if b[i] == b'}' { break; } i += 1; }
+        if i < n && b[i] == b',' { i += 1; }
+    }
+    out
+}
+// SQL 子集: SELECT * FROM <t> [ORDER BY <col> [DESC]] — 镜像解释器 db_parse_sql
+fn __db_parse_sql(sql: &str) -> (String, Option<String>, bool) {
+    let mut table = String::new();
+    let mut order_col = None;
+    let mut desc = false;
+    let upper = sql.to_uppercase();
+    if let Some(fi) = upper.find("FROM ") {
+        let rest = &sql[fi + 5..];
+        let mut t = String::new();
+        for c in rest.chars() { if c.is_whitespace() { break; } t.push(c); }
+        table = t;
+    }
+    if let Some(oi) = upper.find("ORDER BY ") {
+        let rest = &sql[oi + 9..];
+        let mut col = String::new();
+        for c in rest.chars() { if c.is_whitespace() { break; } col.push(c); }
+        order_col = Some(col);
+        desc = upper[oi..].contains("DESC");
+    }
+    (table, order_col, desc)
+}
+fn __db_query(sql: &str) -> Result<Vec<__Map<String>>, String> {
+    let (table, order_col, desc) = __db_parse_sql(sql);
+    let content = std::fs::read_to_string("account.db").unwrap_or_default();
+    let mut rows: Vec<Vec<(String, String)>> = Vec::new();
+    for line in content.lines() {
+        if line.trim().is_empty() { continue; }
+        let row = __db_parse_row(line);
+        let t = row.iter().find(|(k, _)| k == "__table").map(|(_, v)| v.clone()).unwrap_or_default();
+        if t == table { rows.push(row); }
+    }
+    if let Some(col) = order_col {
+        rows.sort_by(|a, b| {
+            let av = a.iter().find(|(k, _)| k == &col).map(|(_, v)| v.clone()).unwrap_or_default();
+            let bv = b.iter().find(|(k, _)| k == &col).map(|(_, v)| v.clone()).unwrap_or_default();
+            let ord = av.cmp(&bv);
+            if desc { ord.reverse() } else { ord }
+        });
+    }
+    let mut maps = Vec::new();
+    for row in rows {
+        let mut m = __Map::new();
+        for (k, v) in row {
+            if k != "__table" { m.insert(k, v); }
+        }
+        maps.push(m);
+    }
+    Ok(maps)
+}
+fn __db_delete(table: &str, id: &str) -> Result<(), String> {
+    let content = std::fs::read_to_string("account.db").unwrap_or_default();
+    let mut kept = String::new();
+    for line in content.lines() {
+        if line.trim().is_empty() { continue; }
+        let row = __db_parse_row(line);
+        let t = row.iter().find(|(k, _)| k == "__table").map(|(_, v)| v.clone()).unwrap_or_default();
+        let rid = row.iter().find(|(k, _)| k == "id").map(|(_, v)| v.clone()).unwrap_or_default();
+        if !(t == table && rid == id) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    let _ = std::fs::write("account.db", kept);
+    Ok(())
+}
+fn __ui_rerender() {
+    if __ui_headless() { return; }
+    unsafe { PostMessageW(*__UI_ROOT_WIN.get_or_init(|| std::sync::Mutex::new(0)).lock().unwrap(), 0x0400 + 7, 0, 0); }
 }
 fn __ui_run() {
     if __ui_headless() { return; }
@@ -768,10 +1032,31 @@ struct Emitter {
     ui_cbs: Vec<String>,
     /// SD-16: ui 块内控件临时变量计数(每 UiOp 复位)
     ui_n: usize,
+    /// SD-16b: 项级组件表(name -> def)
+    components: Vec<crate::ast::UiDef>,
+    /// SD-16b: 匿名回调站点计数(每组件复位)
+    ui_site_n: usize,
+    /// SD-16b: 当前发射体(渲染 thunk/回调)的状态字段名 — assign 目标加 * 解引用
+    ui_st_fields: Vec<String>,
+    /// SD-16b: 当前组件名(None = 语句级 ui{} 形态)
+    ui_comp: Option<String>,
+    /// SD-16b: 待发射匿名回调(渲染块遍历时收集, 顶层统一发射)
+    ui_pending_cbs: Vec<UiPendingCb>,
+    /// SD-16b: db.insert 引用的 struct 名(序列化器按需发放)
+    db_json_targets: Vec<String>,
     loop_depth: usize,
     vars: Vec<(String, RTy)>,
     cur_ret: RTy,
     cur_is_main: bool,
+}
+
+/// SD-16b: 匿名按钮回调(尾随块)待发射项
+struct UiPendingCb {
+    name: String,                  // __cb_<comp>_s<site>
+    cap_name: Option<String>,      // __Cap_<...> 捕获结构名(无捕获 = None)
+    cap_fields: Vec<(String, RTy)>,
+    body: crate::ast::Block,
+    comp: String,
 }
 
 impl Emitter {
@@ -789,6 +1074,12 @@ impl Emitter {
             dyn_maps: Vec::new(),
             ui_cbs: Vec::new(),
             ui_n: 0,
+            components: Vec::new(),
+            ui_site_n: 0,
+            ui_st_fields: Vec::new(),
+            ui_comp: None,
+            ui_pending_cbs: Vec::new(),
+            db_json_targets: Vec::new(),
             loop_depth: 0,
             vars: Vec::new(),
             cur_ret: RTy::Unit,
@@ -797,6 +1088,34 @@ impl Emitter {
     }
 
     fn collect(&mut self, p: &Program) {
+        // 三遍式: ①登记全量类型名字宇宙(占位) → ②填字段/载荷真型(ty_of 需完整宇宙,
+        // module 展开后的前向引用才不被未知 Named→Str 误判) → ③fn 签名与全局
+        for item in &p.items {
+            match item {
+                Item::Struct(sd) => { self.structs.insert(sd.name.clone(), Vec::new()); }
+                Item::Enum(ed) => {
+                    let vs: Vec<(String, usize)> = ed.variants.iter().map(|v| (v.name.clone(), v.payload.len())).collect();
+                    self.enums.insert(ed.name.clone(), vs);
+                }
+                Item::Ui(u) => { self.components.push(u.clone()); }
+                _ => {}
+            }
+        }
+        for item in &p.items {
+            match item {
+                Item::Struct(sd) => {
+                    let fields: Vec<(String, RTy)> = sd.fields.iter().map(|f| (f.name.clone(), self.ty_of(&f.ty))).collect();
+                    self.structs.insert(sd.name.clone(), fields);
+                }
+                Item::Enum(ed) => {
+                    for v in &ed.variants {
+                        let pts: Vec<RTy> = v.payload.iter().map(|t| self.ty_of(t)).collect();
+                        self.variant_types.insert(v.name.clone(), pts);
+                    }
+                }
+                _ => {}
+            }
+        }
         for item in &p.items {
             match item {
                 Item::Fn(f) => {
@@ -804,22 +1123,6 @@ impl Emitter {
                     let ret = f.sig.ret.as_ref().map(|t| self.ty_of(t)).unwrap_or(RTy::Unit);
                     self.fns.insert(f.sig.name.clone(), pts);
                     self.fn_ret.insert(f.sig.name.clone(), ret);
-                }
-                Item::Struct(sd) => {
-                    let fields: Vec<(String, RTy)> = sd
-                        .fields
-                        .iter()
-                        .map(|f| (f.name.clone(), self.ty_of(&f.ty)))
-                        .collect();
-                    self.structs.insert(sd.name.clone(), fields);
-                }
-                Item::Enum(ed) => {
-                    let vs: Vec<(String, usize)> = ed.variants.iter().map(|v| (v.name.clone(), v.payload.len())).collect();
-                    self.enums.insert(ed.name.clone(), vs);
-                    for v in &ed.variants {
-                        let pts: Vec<RTy> = v.payload.iter().map(|t| self.ty_of(t)).collect();
-                        self.variant_types.insert(v.name.clone(), pts);
-                    }
                 }
                 Item::GlobalState(g) => {
                     self.global_defs.push(g.clone());
@@ -913,7 +1216,16 @@ impl Emitter {
                     "f32" | "f64" => RTy::F64,
                     "bool" => RTy::Bool,
                     "char" | "String" => RTy::Str,
-                    _ => RTy::Named(name),
+                    // SD-16b: 未定义类型(UNKNOWN_TYPE 警告级, 如例子里的 AppError)
+                    // 映射为 String 使产物可编译 — 解释器侧本就是动态值。
+                    // collect 的预扫描保证 structs/enums 已含全量类型宇宙(含 module 展开)
+                    _ => {
+                        if self.structs.contains_key(&name) || self.enums.contains_key(&name) {
+                            RTy::Named(name)
+                        } else {
+                            RTy::Str
+                        }
+                    }
                 }
             }
             Type::Ref { ty, .. } => self.ty_of(ty),
@@ -1082,6 +1394,41 @@ impl Emitter {
                 Item::Fn(f) => out.push_str(&self.emit_fn(f)),
                 _ => {}
             }
+        }
+        // SD-16b: 项级组件(__St/访问器/sync/render thunk/comp 入口) — 遍历渲染块收集待发回调
+        let comps = self.components.clone();
+        for u in &comps {
+            out.push_str(&self.emit_component(u));
+        }
+        // SD-16b: 匿名回调 fn(可能带捕获结构)
+        let pend = std::mem::take(&mut self.ui_pending_cbs);
+        for cb in &pend {
+            out.push_str(&self.emit_pending_cb(cb));
+        }
+        // SD-16b: db.insert 的 struct 序列化器 — 仅对 db.insert 实参实际引用的 struct 发放
+        // (放在组件/回调发射之后: db.insert 也出现在回调体里, 引用在遍历中登记)
+        let structs = self.structs.clone();
+        let targets = self.db_json_targets.clone();
+        for (sn, fields) in &structs {
+            if !targets.contains(sn) { continue; }
+            out.push_str(&format!("fn __db_json_{}(v: &{}) -> String {{\n", sn, sn));
+            out.push_str("    let mut __parts: Vec<String> = Vec::new();\n");
+            for (fname, ft) in fields {
+                match ft {
+                    RTy::Str => out.push_str(&format!(
+                        "    {{ let mut __e = String::new(); __json_str_escape(&v.{f}, &mut __e); __parts.push(format!(\"\\\"{f}\\\":\\\"{{}}\\\"\", __e)); }}\n",
+                        f = esc_name(fname))),
+                    RTy::F64 => out.push_str(&format!(
+                        "    __parts.push(format!(\"\\\"{f}\\\":{{}}\", v.{f}));\n", f = esc_name(fname))),
+                    RTy::Bool => out.push_str(&format!(
+                        "    __parts.push(format!(\"\\\"{f}\\\":{{}}\", v.{f}));\n", f = esc_name(fname))),
+                    RTy::I64 => out.push_str(&format!(
+                        "    __parts.push(format!(\"\\\"{f}\\\":{{}}\", v.{f}));\n", f = esc_name(fname))),
+                    _ => out.push_str(&format!(
+                        "    __parts.push(format!(\"\\\"{f}\\\":\\\"{{:?}}\\\"\", v.{f}));\n", f = esc_name(fname))),
+                }
+            }
+            out.push_str("    format!(\"{{{}}}\", __parts.join(\",\"))\n}\n\n");
         }
         // SD-16: ui{} 回调包装(extern "C" fn __cb_x() { x(); }) — 只为真实存在的零参 fn
         let mut seen: Vec<String> = Vec::new();
@@ -1320,8 +1667,14 @@ impl Emitter {
             if semi {
                 out.push_str(&format!("{};\n", ts));
             } else {
-                out.push_str(&ts);
-                out.push('\n');
+                // SD-16b: 声明非 Unit 但尾值为 Unit(如 main 尾 run_ui()) → 尾值丢弃 + 返回声明型缺省
+                if mode == BlockMode::FnBody && matches!(self.infer(t), RTy::Unit) {
+                    out.push_str(&format!("{};\n", ts));
+                    out.push_str(&format!("{}return {}\n", ind, default_value(&self.cur_ret)));
+                } else {
+                    out.push_str(&ts);
+                    out.push('\n');
+                }
             }
         }
         out
@@ -1564,6 +1917,10 @@ impl Emitter {
             }
             Expr::Assign { value, .. } => self.infer(value),
             Expr::Call { callee, args, .. } => {
+                // SD-16b: run_ui 恒 Unit(FnBody Unit 尾收敛依赖)
+                if let Expr::Ident { name, .. } = &**callee {
+                    if name == "run_ui" { return RTy::Unit; }
+                }
                 // Map.new() 构造表达式
                 if let Expr::Field { base, field, .. } = &**callee {
                     if field == "new" {
@@ -1576,6 +1933,15 @@ impl Emitter {
                 }
                 // 方法链推断(宿主迭代器管道): iter 透传, map 取闭包体类型, sum 恒 i64
                 if let Expr::Field { base, field, .. } = &**callee {
+                    // SD-16b: db 内建模块返回型(? 解包需要)
+                    if let Expr::Ident { name, .. } = &**base {
+                        if name == "db" {
+                            return match field.as_str() {
+                                "query" => RTy::Res(Box::new(RTy::Vec(Box::new(RTy::Map(Box::new(RTy::Str))))), Box::new(RTy::Str)),
+                                _ => RTy::Res(Box::new(RTy::Unit), Box::new(RTy::Str)),
+                            };
+                        }
+                    }
                     match field.as_str() {
                         "iter" | "filter" | "cloned" | "collect" => return self.infer(base),
                         // Map 取值族: 按接收者载荷类型回填(get -> Opt(elem), 模式绑定下游类型自洽)
@@ -1865,11 +2231,13 @@ impl Emitter {
             }
             Expr::Try(x) => {
                 // 宿主: 失败向上传播,未捕获则 CLI 报错退出; 发射为解包助手(失败 stderr+exit)
+                // 非容器值(? 透传语义, 如 to_f64() 的数字结果)原样通过
                 let t = self.infer(x);
                 let s = self.expr(x);
                 match t {
                     RTy::Opt(_) => format!("__try_opt({})", s),
-                    _ => format!("__try_res({})", s),
+                    RTy::Res(_, _) => format!("__try_res({})", s),
+                    _ => s,
                 }
             }
             Expr::Range { start, end } => {
@@ -1895,6 +2263,18 @@ impl Emitter {
                     })
                     .collect();
                 format!("move |{}| {}", ps.join(", "), self.expr(body))
+            }
+            // SD-16b: 回调体/渲染体上下文中, go{}/ui{状态赋值} 展开为普通块
+            Expr::Go { block, .. } | Expr::UiOp { block, .. } if !self.ui_st_fields.is_empty() => {
+                let mut b = String::from("{\n");
+                for st in &block.stmts {
+                    b.push_str(&self.stmt(st, 0));
+                }
+                if let Some(t) = &block.tail {
+                    b.push_str(&format!("{};\n", self.expr(t)));
+                }
+                b.push_str("}");
+                b
             }
             Expr::Go { .. } => "/* go: 占位 */".into(),
             Expr::UiOp { block, .. } => self.ui_block_expr(block),
@@ -1952,12 +2332,46 @@ impl Emitter {
     }
 
     fn ui_expr(&mut self, e: &Expr, parent: &str, out: &mut String) {
-        // ui 块内嵌套 ui{}/go{} — R1 不支持, 原样占位
+        // SD-16b: 回调体内的嵌套 ui{ 状态赋值 }/go{ } = 普通块(状态引用经 ui_st_fields 改写)
+        if let (Expr::UiOp { block, .. } | Expr::Go { block, .. }, true) = (e, !self.ui_st_fields.is_empty()) {
+            out.push_str("    {\n");
+            for st in &block.stmts {
+                let s = self.stmt(st, 0);
+                out.push_str("    ");
+                out.push_str(&s);
+                out.push('\n');
+            }
+            if let Some(t) = &block.tail {
+                let ts = self.expr(t);
+                out.push_str(&format!("    {};\n", ts));
+            }
+            out.push_str("    }\n");
+            return;
+        }
+        // ui 块内嵌套 ui{}/go{} — R1 语句级形态不支持, 原样占位
         if matches!(e, Expr::UiOp { .. } | Expr::Go { .. }) {
             out.push_str("    /* ui/go: 占位 */\n");
             return;
         }
+        // Text(...).font_size(n) — 控件方法链
         if let Expr::Call { callee, args, .. } = e {
+            if let Expr::Field { base, field, .. } = &**callee {
+                if field == "font_size" {
+                    if let Expr::Call { callee: bc, args: bargs, .. } = &**base {
+                        if let Expr::Ident { name, .. } = &**bc {
+                            if name == "Text" {
+                                let t0 = bargs.first().map(|a| self.ui_arg(a)).unwrap_or_else(|| "\"\"".into());
+                                let px = args.first().map(|a| self.expr(&a.expr)).unwrap_or_else(|| "28".into());
+                                let v = format!("__ui_w{}", self.ui_n);
+                                self.ui_n += 1;
+                                out.push_str(&format!("    let {} = __ui_text_new({}, {});\n", v, parent, t0));
+                                out.push_str(&format!("    __ui_set_font_h({}, {});\n", v, px));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             if let Expr::Ident { name, .. } = &**callee {
                 match name.as_str() {
                     "Window" => {
@@ -1999,12 +2413,89 @@ impl Emitter {
                         }
                         return;
                     }
+                    // SD-16b: TextInput(bind = <状态字段>, type = number) — 命名实参形态
+                    "TextInput" => {
+                        let mut ph = "\"\"".to_string();
+                        let mut bind_field: Option<String> = None;
+                        let mut numeric = false;
+                        for a in args {
+                            match a.name.as_deref() {
+                                Some("bind") => {
+                                    if let Expr::Ident { name: f, .. } = &a.expr { bind_field = Some(f.clone()); }
+                                }
+                                Some("type") => {
+                                    if matches!(&a.expr, Expr::Ident { name, .. } if name == "number") { numeric = true; }
+                                }
+                                _ => { if a.name.is_none() || a.name.as_deref() == Some("placeholder") { ph = self.ui_arg(a); } }
+                            }
+                        }
+                        let v = format!("__ui_w{}", self.ui_n);
+                        self.ui_n += 1;
+                        out.push_str(&format!("    let {} = __ui_input_new_ex({}, {}, {});\n", v, parent, ph, numeric));
+                        if let (Some(f), Some(comp)) = (&bind_field, &self.ui_comp) {
+                            out.push_str(&format!("    __ui_bind({}, {}, {});\n", v, rust_str_lit(comp), rust_str_lit(f)));
+                            if self.ui_st_fields.contains(f) {
+                                out.push_str(&format!("    __ui_set_text({}, &{}.clone());\n", v, esc_name(f)));
+                            }
+                        }
+                        return;
+                    }
                     "Button" => {
                         let label = args.first().map(|a| self.ui_arg(a)).unwrap_or_else(|| "\"\"".into());
+                        // 尾随闭包 = 匿名回调(M7-R2); 字符串第二参 = 具名回调(M7-R1)
+                        let anon = args.iter().find(|a| matches!(&a.expr, Expr::Closure { .. }));
                         let cb = args.get(1).and_then(|a| match &a.expr {
                             Expr::Str(s) => Some(s.clone()),
                             _ => None,
                         });
+                        if let Some(Expr::Closure { body, .. }) = anon.map(|a| &a.expr) {
+                            if let Expr::Block(cbb) = &**body {
+                                let comp = match &self.ui_comp { Some(c) => c.clone(), None => {
+                                    out.push_str(&format!("    /* 匿名 Button: 语句级形态未注册 */\n    let _ = __ui_button_new({}, {}, \"\");\n", parent, label));
+                                    return;
+                                }};
+                                let site = format!("{}", self.ui_site_n);
+                                self.ui_site_n += 1;
+                                let v = format!("__ui_w{}", self.ui_n);
+                                self.ui_n += 1;
+                                out.push_str(&format!("    let {} = __ui_button_new({}, {}, \"\");\n", v, parent, label));
+                                // 捕获扫描: 自由变量过滤(状态字段/fn/全局/内建/模块名)
+                                let mut bound = Vec::new();
+                                let mut free = Vec::new();
+                                self.free_idents_block(cbb, &mut bound, &mut free);
+                                let mut cap_fields: Vec<(String, RTy)> = Vec::new();
+                                for f in free {
+                                    if self.ui_st_fields.contains(&f) { continue; }
+                                    if self.fns.contains_key(&f) { continue; }
+                                    if self.globals.contains_key(&f) { continue; }
+                                    if crate::hir::BUILTIN_GLOBALS.contains(&f.as_str()) { continue; }
+                                    if f == "db" || f == "http" || f == "json" { continue; }
+                                    let t = self.infer(&Expr::Ident { name: f.clone(), span: crate::token::Span::new(0, 0) });
+                                    if matches!(t, RTy::Unknown) { continue; }
+                                    cap_fields.push((f, t));
+                                }
+                                if cap_fields.is_empty() {
+                                    out.push_str(&format!("    __ui_set_cb({}, {}_s{} as usize, None);\n", v, esc_name(&comp), site));
+                                } else {
+                                    let cap_name = format!("__Cap_{}_{}", comp, site);
+                                    let mut inits = Vec::new();
+                                    for (f, _) in &cap_fields {
+                                        inits.push(format!("{}: {}.clone()", esc_name(f), esc_name(f)));
+                                    }
+                                    out.push_str(&format!(
+                                        "    __ui_set_cb({}, {}_s{} as usize, Some(Box::new({} {{ {} }})));\n",
+                                        v, esc_name(&comp), site, cap_name, inits.join(", ")));
+                                }
+                                self.ui_pending_cbs.push(UiPendingCb {
+                                    name: format!("{}_s{}", esc_name(&comp), site),
+                                    cap_name: if cap_fields.is_empty() { None } else { Some(format!("__Cap_{}_{}", comp, site)) },
+                                    cap_fields,
+                                    body: (**cbb).clone(),
+                                    comp,
+                                });
+                                return;
+                            }
+                        }
                         match cb {
                             Some(c) if self.fns.contains_key(&c) => {
                                 if !self.ui_cbs.contains(&c) { self.ui_cbs.push(c.clone()); }
@@ -2016,10 +2507,29 @@ impl Emitter {
                         return;
                     }
                     "List" => {
+                        // 双形态: 首参字符串字面量 = 列表框句柄注入(M7-R1); 其余 + 尾闭包 = 逐行声明式(M7-R2)
                         let bind = args.first().and_then(|a| match &a.expr {
                             Expr::Str(s) => Some(s.clone()),
                             _ => None,
                         });
+                        if bind.is_none() {
+                            if let Some(cl) = args.iter().find(|a| matches!(&a.expr, Expr::Closure { .. })) {
+                                if let Expr::Closure { params, body, .. } = &cl.expr {
+                                    let rname = params.first().map(|p| p.name.clone()).unwrap_or_else(|| "__r".into());
+                                    let vec_expr = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                                    let vt = self.infer(&args[0].expr);
+                                    let elem = match &vt { RTy::Vec(el) => (**el).clone(), _ => RTy::Unknown };
+                                    self.set_var(&rname, elem);
+                                    out.push_str(&format!("    for {} in ({}).clone() {{\n", esc_name(&rname), vec_expr));
+                                    if let Expr::Block(lb) = &**body {
+                                        self.ui_stmts(&lb.stmts, parent, out);
+                                        if let Some(t) = &lb.tail { self.ui_expr(t, parent, out); }
+                                    }
+                                    out.push_str("    }\n");
+                                    return;
+                                }
+                            }
+                        }
                         let call = format!("__ui_listbox_new({})", parent);
                         match bind {
                             Some(g) if self.globals.contains_key(&g) => {
@@ -2027,6 +2537,31 @@ impl Emitter {
                             }
                             _ => out.push_str(&format!("    let _ = {};\n", call)),
                         }
+                        return;
+                    }
+                    "ListItem" | "Column" => {
+                        // 透明容器: 子控件直入当前纵向流
+                        for a in args {
+                            if let Expr::Closure { body, .. } = &a.expr {
+                                if let Expr::Block(cb) = &**body {
+                                    self.ui_stmts(&cb.stmts, parent, out);
+                                    if let Some(t) = &cb.tail { self.ui_expr(t, parent, out); }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    "Row" => {
+                        out.push_str(&format!("    __ui_row_begin({});\n", parent));
+                        for a in args {
+                            if let Expr::Closure { body, .. } = &a.expr {
+                                if let Expr::Block(cb) = &**body {
+                                    self.ui_stmts(&cb.stmts, parent, out);
+                                    if let Some(t) = &cb.tail { self.ui_expr(t, parent, out); }
+                                }
+                            }
+                        }
+                        out.push_str("    __ui_row_end();\n");
                         return;
                     }
                     _ => {}
@@ -2038,6 +2573,287 @@ impl Emitter {
         out.push_str("    ");
         out.push_str(&s);
         out.push_str(";\n");
+    }
+
+    fn emit_component(&mut self, u: &crate::ast::UiDef) -> String {
+        let n = u.name.clone();
+        let fields = self.comp_fields(u);
+        let fnames: Vec<String> = fields.iter().map(|(f, _, _)| f.clone()).collect();
+        let mut s = String::new();
+        // __St 结构 + Default
+        s += &format!("#[derive(Clone)]\nstruct __St_{} {{\n", n);
+        for (f, t, _) in &fields { s += &format!("    {}: {},\n", esc_name(f), t.rust_str()); }
+        s += "}\n\n";
+        s += &format!("impl Default for __St_{} {{\n    fn default() -> Self {{\n        __St_{} {{\n", n, n);
+        for (f, t, _) in &fields { s += &format!("            {}: {},\n", esc_name(f), default_value(t)); }
+        s += "        }\n    }\n}\n\n";
+        // 状态访问器(OnceLock<Mutex> + default 初始化)
+        s += &format!("fn __st_{}() -> std::sync::MutexGuard<'static, __St_{}> {{\n", n, n);
+        s += "    static __S: std::sync::OnceLock<std::sync::Mutex<__St_";
+        s += &n;
+        s += ">> = std::sync::OnceLock::new();\n";
+        s += &format!("    __S.get_or_init(|| std::sync::Mutex::new(__St_{}::default())).lock().unwrap()\n}}\n\n", n);
+        // bind 同步器(回调派发前由回调体序言调用)
+        let binds = u.render.as_ref().map(|rb| { let mut b = Vec::new(); self.collect_binds_block(rb, &mut b); b }).unwrap_or_default();
+        s += &format!("fn __ui_sync_{}() {{\n", n);
+        s += &format!("    let vals = __ui_bindvals_drain(\"{}\");\n", n);
+        s += "    if vals.is_empty() { return; }\n";
+        s += &format!("    let mut st = __st_{}();\n", n);
+        s += "    for (f, v) in vals {\n        match f.as_str() {\n";
+        for b in &binds { s += &format!("            \"{}\" => st.{} = v,\n", b, esc_name(b)); }
+        s += "            _ => {}\n        }\n    }\n}\n\n";
+        // 渲染 thunk: 状态字段以 &mut 槽暴露(读自动解引用, 赋值经 ui_st_fields 改写 *f)
+        s += &format!("extern \"C\" fn __ui_render_{}() {{\n", n);
+        s += &format!("    let st = &mut *__st_{}();\n", n);
+        for (f, _, _) in &fields { s += &format!("    let {} = &mut st.{};\n", esc_name(f), esc_name(f)); }
+        self.ui_comp = Some(n.clone());
+        self.ui_st_fields = fnames.clone();
+        self.ui_site_n = 0;
+        self.ui_n = 0;
+        let saved_vars = self.vars.clone();
+        self.vars.clear();
+        for (f, t, _) in &fields { self.set_var(f, t.clone()); }
+        if let Some(rb) = &u.render {
+            let mut body = String::new();
+            self.ui_stmts(&rb.stmts, "__ui_root()", &mut body);
+            if let Some(t) = &rb.tail { self.ui_expr(t, "__ui_root()", &mut body); }
+            s += &body;
+        }
+        self.vars = saved_vars;
+        self.ui_st_fields.clear();
+        self.ui_comp = None;
+        s += "}\n\n";
+        // 组件入口: 状态初始化(声明初始式) → 建窗(props) → 注册渲染 → 首渲染 → 消息循环
+        s += &format!("fn __ui_comp_{}() {{\n", n);
+        let mut init_parts = Vec::new();
+        for (f, t, init) in &fields {
+            let v = match init {
+                Some(e) => {
+                    if self.is_fresh_expr(e) { self.expr(e) } else { format!("{}.clone()", self.expr(e)) }
+                }
+                None => default_value(t),
+            };
+            init_parts.push(format!("{}: {}", esc_name(f), v));
+        }
+        s += &format!("    *__st_{}() = __St_{} {{ {} }};\n", n, n, init_parts.join(", "));
+        let mut title = "\"Aine\"".to_string();
+        let mut size = "(640, 480)".to_string();
+        for p in &u.props {
+            match p.name.as_str() {
+                "title" => { let t0 = self.infer(&p.value); title = self.clone_if_container(&p.value, &t0); }
+                "size" => size = self.expr(&p.value),
+                _ => {}
+            }
+        }
+        s += &format!("    let __t = {};\n    let __sz = {};\n", title, size);
+        s += "    let __root = __ui_window_new(&__t, (__sz).0 as i64, (__sz).1 as i64);\n";
+        s += "    __ui_set_root(__root);\n";
+        s += &format!("    __ui_set_render(__ui_render_{});\n", n);
+        s += &format!("    __ui_render_{}();\n", n);
+        s += "    __ui_run();\n}\n\n";
+        s
+    }
+
+    fn emit_pending_cb(&mut self, cb: &UiPendingCb) -> String {
+        let comp_def = self.components.iter().find(|c| c.name == cb.comp).cloned();
+        let mut s = String::new();
+        if let Some(cn) = &cb.cap_name {
+            s += &format!("#[derive(Clone)]\nstruct {} {{\n", cn);
+            for (f, t) in &cb.cap_fields { s += &format!("    {}: {},\n", esc_name(f), t.rust_str()); }
+            s += "}\n\n";
+        }
+        s += &format!("extern \"C\" fn {}(cap: usize) {{\n", cb.name);
+        if let Some(cn) = &cb.cap_name {
+            s += &format!("    let __cap = unsafe {{ Box::from_raw(cap as *mut {}) }};\n", cn);
+            for (f, _) in &cb.cap_fields { s += &format!("    let {} = __cap.{};\n", esc_name(f), esc_name(f)); }
+        } else {
+            s += "    let _ = cap;\n";
+        }
+        s += &format!("    __ui_sync_{}();\n", cb.comp);
+        s += &format!("    let st = &mut *__st_{}();\n", cb.comp);
+        let mut stf = Vec::new();
+        let saved_vars = self.vars.clone();
+        self.vars.clear();
+        if let Some(u) = &comp_def {
+            for sl in &u.states {
+                if let Some(f) = sl.pat.ident_name() {
+                    let t = self.ty_of_opt(&sl.ty);
+                    let t = if matches!(t, RTy::Unknown) { RTy::I64 } else { t };
+                    self.set_var(&f, t.clone());
+                    stf.push(f);
+                }
+            }
+        }
+        for (f, t) in &cb.cap_fields { self.set_var(f, t.clone()); }
+        self.ui_st_fields = stf.clone();
+        for f in &stf { s += &format!("    let {} = &mut st.{};\n", esc_name(f), esc_name(f)); }
+        s += "    {\n";
+        let inner = self.block(&cb.body, 1, BlockMode::Stmt);
+        s += &inner;
+        s += "    }\n";
+        s += "    __ui_rerender();\n";
+        self.vars = saved_vars;
+        self.ui_st_fields.clear();
+        self.ui_comp = None;
+        s += "}\n\n";
+        s
+    }
+
+    /// 组件状态字段 (name, RTy, init)
+    fn comp_fields(&self, u: &crate::ast::UiDef) -> Vec<(String, RTy, Option<crate::ast::Expr>)> {
+        let mut out = Vec::new();
+        for sl in &u.states {
+            let fname = match sl.pat.ident_name() { Some(f) => f, None => continue };
+            let ft = self.ty_of_opt(&sl.ty);
+            let ft = if matches!(ft, RTy::Unknown) { RTy::I64 } else { ft };
+            out.push((fname, ft, sl.init.as_ref().map(|b| (**b).clone())));
+        }
+        out
+    }
+
+    /// 渲染块 TextInput bind 字段收集
+    fn collect_binds_block(&self, b: &crate::ast::Block, out: &mut Vec<String>) {
+        for st in &b.stmts { self.collect_binds_stmt(st, out); }
+        if let Some(t) = &b.tail { self.collect_binds_expr(t, out); }
+    }
+    fn collect_binds_stmt(&self, st: &Stmt, out: &mut Vec<String>) {
+        match st {
+            Stmt::Let(l) => { if let Some(e) = &l.init { self.collect_binds_expr(e, out); } }
+            Stmt::Expr(e) | Stmt::Defer(e) => self.collect_binds_expr(e, out),
+            Stmt::If(i) => {
+                self.collect_binds_expr(&i.cond, out);
+                self.collect_binds_block(&i.then_branch, out);
+                if let Some(el) = &i.else_branch {
+                    if let Expr::Block(eb) = &**el { self.collect_binds_block(eb, out); } else { self.collect_binds_expr(el, out); }
+                }
+            }
+            Stmt::While { cond, body, .. } => { self.collect_binds_expr(cond, out); self.collect_binds_block(body, out); }
+            Stmt::For { iter, body, .. } => { self.collect_binds_expr(iter, out); self.collect_binds_block(body, out); }
+            Stmt::Block(b) => self.collect_binds_block(b, out),
+            Stmt::TryCatch(t) => { self.collect_binds_block(&t.try_block, out); self.collect_binds_block(&t.catch_block, out); }
+            _ => {}
+        }
+    }
+    fn collect_binds_expr(&self, e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Ident { name, .. } = &**callee {
+                    if name == "TextInput" {
+                        for a in args {
+                            if a.name.as_deref() == Some("bind") {
+                                if let Expr::Ident { name: f, .. } = &a.expr { out.push(f.clone()); }
+                            }
+                        }
+                    }
+                }
+                if let Expr::Field { base, .. } = &**callee { self.collect_binds_expr(base, out); }
+                for a in args { self.collect_binds_expr(&a.expr, out); }
+            }
+            Expr::Field { base, .. } | Expr::Index { base, index: _ } | Expr::Unary { expr: base, .. } | Expr::Try(base) | Expr::Paren(base) => self.collect_binds_expr(base, out),
+            Expr::Binary { lhs, rhs, .. } => { self.collect_binds_expr(lhs, out); self.collect_binds_expr(rhs, out); }
+            Expr::Assign { target, value, .. } => { self.collect_binds_expr(target, out); self.collect_binds_expr(value, out); }
+            Expr::Closure { body, .. } => self.collect_binds_expr(body, out),
+            Expr::Block(b) => self.collect_binds_block(b, out),
+            Expr::If(i) => {
+                self.collect_binds_expr(&i.cond, out);
+                self.collect_binds_block(&i.then_branch, out);
+                if let Some(el) = &i.else_branch {
+                    if let Expr::Block(eb) = &**el { self.collect_binds_block(eb, out); } else { self.collect_binds_expr(el, out); }
+                }
+            }
+            Expr::Match { scrutinee, arms, .. } => {
+                self.collect_binds_expr(scrutinee, out);
+                for arm in arms { self.collect_binds_expr(&arm.value, out); }
+            }
+            Expr::Tuple(items) => { for x in items { self.collect_binds_expr(x, out); } }
+            _ => {}
+        }
+    }
+
+    /// 回调体自由变量扫描: 引用但未在本体绑定的 Ident(排除状态字段在调用方过滤)
+    fn free_idents_block(&self, b: &crate::ast::Block, bound: &mut Vec<String>, free: &mut Vec<String>) {
+        for st in &b.stmts { self.free_idents_stmt(st, bound, free); }
+        if let Some(t) = &b.tail { self.free_idents_expr(t, bound, free); }
+    }
+    fn free_idents_stmt(&self, st: &Stmt, bound: &mut Vec<String>, free: &mut Vec<String>) {
+        match st {
+            Stmt::Let(l) => {
+                if let Some(e) = &l.init { self.free_idents_expr(e, bound, free); }
+                if let Some(f) = l.pat.ident_name() { bound.push(f); }
+            }
+            Stmt::Expr(e) | Stmt::Defer(e) => self.free_idents_expr(e, bound, free),
+            Stmt::If(i) => {
+                self.free_idents_expr(&i.cond, bound, free);
+                self.free_idents_block(&i.then_branch, bound, free);
+                if let Some(el) = &i.else_branch {
+                    if let Expr::Block(eb) = &**el { self.free_idents_block(eb, bound, free); } else { self.free_idents_expr(el, bound, free); }
+                }
+            }
+            Stmt::While { cond, body, .. } => { self.free_idents_expr(cond, bound, free); self.free_idents_block(body, bound, free); }
+            Stmt::For { pat, iter, body, .. } => {
+                self.free_idents_expr(iter, bound, free);
+                if let Some(v) = pat.ident_name() { bound.push(v); }
+                self.free_idents_block(body, bound, free);
+            }
+            Stmt::Block(b) => self.free_idents_block(b, bound, free),
+            Stmt::TryCatch(t) => {
+                self.free_idents_block(&t.try_block, bound, free);
+                if let Some(p) = &t.catch_param { bound.push(p.name.clone()); }
+                self.free_idents_block(&t.catch_block, bound, free);
+            }
+            Stmt::Return(Some(e)) => self.free_idents_expr(e, bound, free),
+            _ => {}
+        }
+    }
+    fn pat_bind_names(&self, pat: &crate::ast::Pattern, bound: &mut Vec<String>) {
+        if let Some(n) = pat.ident_name() { bound.push(n); }
+    }
+    fn free_idents_expr(&self, e: &Expr, bound: &mut Vec<String>, free: &mut Vec<String>) {
+        match e {
+            Expr::Ident { name, .. } => {
+                if !bound.contains(name) && !free.contains(name) { free.push(name.clone()); }
+            }
+            Expr::Call { callee, args, .. } => {
+                // 调用目标名不是捕获(fn 调用/变体构造); db.init 的 base db 同理不排除(base 仍走 Field 臂)
+                if let Expr::Field { base, .. } = &**callee { self.free_idents_expr(base, bound, free); }
+                for a in args { self.free_idents_expr(&a.expr, bound, free); }
+            }
+            Expr::Field { base, .. } => self.free_idents_expr(base, bound, free),
+            Expr::Index { base, index } => { self.free_idents_expr(base, bound, free); self.free_idents_expr(index, bound, free); }
+            Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Paren(expr) => self.free_idents_expr(expr, bound, free),
+            Expr::Binary { lhs, rhs, .. } => { self.free_idents_expr(lhs, bound, free); self.free_idents_expr(rhs, bound, free); }
+            Expr::Assign { target, value, .. } => { self.free_idents_expr(target, bound, free); self.free_idents_expr(value, bound, free); }
+            Expr::Closure { params, body, .. } => {
+                let nb = bound.len();
+                for p in params { bound.push(p.name.clone()); }
+                self.free_idents_expr(body, bound, free);
+                bound.truncate(nb);
+            }
+            Expr::Block(b) => self.free_idents_block(b, bound, free),
+            Expr::If(i) => {
+                self.free_idents_expr(&i.cond, bound, free);
+                self.free_idents_block(&i.then_branch, bound, free);
+                if let Some(el) = &i.else_branch {
+                    if let Expr::Block(eb) = &**el { self.free_idents_block(eb, bound, free); } else { self.free_idents_expr(el, bound, free); }
+                }
+            }
+            Expr::Match { scrutinee, arms, .. } => {
+                self.free_idents_expr(scrutinee, bound, free);
+                for arm in arms {
+                    let nb = bound.len();
+                    self.pat_bind_names(&arm.pat, bound);
+                    self.free_idents_expr(&arm.value, bound, free);
+                    bound.truncate(nb);
+                }
+            }
+            Expr::Tuple(items) => { for x in items { self.free_idents_expr(x, bound, free); } }
+            Expr::Range { start, end } => {
+                if let Some(s) = start { self.free_idents_expr(s, bound, free); }
+                if let Some(en) = end { self.free_idents_expr(en, bound, free); }
+            }
+            Expr::UiOp { block, .. } | Expr::Go { block, .. } => self.free_idents_block(block, bound, free),
+            _ => {}
+        }
     }
 
     fn binop(&mut self, op: &BinOp, lhs: &Expr, rhs: &Expr) -> String {
@@ -2069,7 +2885,11 @@ impl Emitter {
 
     fn assign_emit(&mut self, op: &AssignOp, target: &Expr, value: &Expr) -> String {
         let _ = op;
-        let ts = self.expr_no_clone(target);
+        // SD-16b: 状态字段赋值目标 = *f(&mut 槽解引用)
+        let ts = match target {
+            Expr::Ident { name, .. } if self.ui_st_fields.contains(name) => format!("*{}", esc_name(name)),
+            _ => self.expr_no_clone(target),
+        };
         match op {
             AssignOp::Assign => {
                 // 拼接 peephole: x = x + y -> x.push_str(&y)(immutable 拼接 O(n) -> O(y), 语句位等价)
@@ -2298,6 +3118,17 @@ impl Emitter {
                     "listbox_selected" => {
                         let h = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__ui_listbox_selected({})", h);
+                    }
+                    // SD-16b: run_ui(<组件名>) → 组件入口函数
+                    "run_ui" => {
+                        if let Some(a0) = args.first() {
+                            if let Expr::Ident { name, .. } = &a0.expr {
+                                if self.components.iter().any(|c| &c.name == name) {
+                                    return format!("__ui_comp_{}()", name);
+                                }
+                            }
+                        }
+                        return "/* run_ui: 无组件实参 */()".into();
                     }
                     _ => esc_name(name),
                 }
@@ -2541,6 +3372,29 @@ impl Emitter {
     }
 
     fn method_call(&mut self, base: &Expr, mname: &str, args: &[CallArg]) -> String {
+        // SD-16b: db 内建模块(JSONL) — PRELUDE __db_*
+        if let Expr::Ident { name, .. } = base {
+            if name == "db" {
+                let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                let a1 = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                return match mname {
+                    "init" => format!("__db_init(&{})", a0),
+                    "query" => format!("__db_query(&{})", a0),
+                    "insert" => {
+                        let rt = args.get(1).map(|a| self.infer(&a.expr)).unwrap_or(RTy::Unknown);
+                        match rt {
+                            RTy::Named(t) => {
+                                if !self.db_json_targets.contains(&t) { self.db_json_targets.push(t.clone()); }
+                                format!("__db_insert(&{}, &__db_json_{}(&{}))", a0, t, a1)
+                            }
+                            _ => format!("__db_insert(&{}, &format!(\\\"value\\\":\\\"{{}}\\\", ({}).__disp()))", a0, a1),
+                        }
+                    }
+                    "delete" => format!("__db_delete(&{}, &({}).__disp())", a0, a1),
+                    _ => format!("/* db 无方法 {} */()", mname),
+                };
+            }
+        }
         let bt = self.infer(base);
         let bs = self.expr_no_clone(base);
         let a0 = args.first().map(|a| self.expr(&a.expr));
@@ -2616,6 +3470,13 @@ impl Emitter {
             (RTy::F64, "to_f64") => format!("{}", bs),
             (RTy::F64, "len") => format!("(({}).to_string().len() as i64)", bs),
             (RTy::Str, "to_f64") => format!("{}.trim().parse::<f64>().unwrap_or(0.0)", bs),
+            // SD-16b: Unknown 接收者(推断链未达, 如 unwrap_or 链后的 String)按宿主 display 语义解析
+            (_, "to_i32") | (_, "to_i64") if matches!(bt, RTy::Unknown) => {
+                format!("({}).__disp().trim().parse::<i64>().unwrap_or(0)", bs)
+            }
+            (_, "to_f64") if matches!(bt, RTy::Unknown) => {
+                format!("({}).__disp().trim().parse::<f64>().unwrap_or(0.0)", bs)
+            }
             (RTy::Str, "codepoint_at") => format!(
                 "{}.chars().nth(({}) as usize).map(|c| c as i64).unwrap_or(0)",
                 bs,

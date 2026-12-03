@@ -1910,3 +1910,31 @@ host 31 + fixpoint + cargo 177 + 9 程序 build 全绿。
 ### 登记(后续 M7-R2)
 - 项级 `ui Name { @state, render }` 组件形(account_book/counter 的声明式全套:TextInput/bind/ListItem/List(r) =>)
 - @state 响应式、动画、热重载;rt_* 自绘轨与 sci_* Scintilla 轨仍归 C 路径/ide.aine
+
+## M7-R2:项级 UI 组件形(SD-16b 扩展,W54-d2 关闭)— 完成 ✅(2026-12-01)
+
+account_book.aine(设计定稿 §69 全形态)编译端到端:项级 `ui Name { @state, render }` + `run_ui(Name)`。
+
+### SD-16b 语义(05-补遗定稿)
+- **状态与重渲染**:@state var → `__St_<N>` + Mutex 全局 `__st_<N>()`;render thunk 以 `&mut st.f` 状态槽暴露字段(读自动解引用,赋值经 ui_st_fields 改写 `*f`);回调后销毁子控件重渲染(PostMessage WM_USER+7)
+- **bind 同步**:WndProc 派发前把所有 bound EDIT 文本读入 bindvals;回调体序言 `__ui_sync_<N>()` 写回状态——回调内读 desc_input 即用户输入
+- **回调捕获**:匿名 Button 自由变量扫描(排除状态/fn/全局/内建/模块)→ `__Cap_<Comp>_<site>` Box 按句柄入注册表(点击 from_raw,重建截断释放)
+- **`go{}` = 同步块;回调内 `?` = unwrap-or-exit;嵌套 `ui{ 状态赋值 }` 展开普通块;FnBody Unit 尾收敛**(main 尾 run_ui() → return Ok(()))
+- **List 双形态**:字面量 = 列表框句柄注入(R1);状态 Vec + `r =>` = for 循环逐行声明式(R2),行内按钮走捕获
+- **db 编译路径**:PRELUDE `__db_*` JSONL 镜像解释器 call_db_method(路径恒 account.db、__table、值字符串化、ORDER BY 子集);`__db_json_<T>` 序列化器按 db.insert 引用**按需发放**(全量发放曾在 module struct 上爆 __disp 未实现)
+- **类型宇宙三遍式 collect**:①登记全量类型名②填字段/载荷真型③fn/全局 — 未定义 Named→String(UNKNOWN_TYPE 警告级,AppError 直接过);预扫描缺失曾致 transpiler/alinterp 前向引用载荷误判为 Str(回归实测后修)
+- **Try 透传修正**:`?` 非容器值原样通过(to_f64() 数字结果;镜像解释器),仅 Opt/Res 解包
+
+### 实现期坑(真窗口/差分实测)
+- 句柄(1-based 注册表)与 Win32 hwnd 双空间:`__ui_root()` 返回句柄而 add_child 拿 hwnd 比较 → Row 永远失配;`__ui_set_root` 双记修正
+- `grep -c` 零匹配返回码 1 断了 `&&` 链 → 差分跑的是旧二进制(假通过);改显式步骤
+- 站点名双 s(AccountBook_ss0)与 cap 名缺前缀(__Cap_1)— 测试断言同步
+
+### 测试与验证
+- cargo **184**(+组件发射冒烟:__St/render thunk/状态槽序言/db_json_Record 按需/捕获结构/Row)
+- 差分 **68/125** 零回归(transpiler+alinterp 曾因 collect 顺序回归至 66,三遍式修复后恢复)
+- parse_diff **13/13**;account_book HEADLESS rc=0 + main 返回 Ok(())
+- **真窗口实测**:总余额 0.0 → 输入"午餐"/金额 → 添加 → 行"午餐 - 255.0"+ 总额 255.0 → 删除 → 行消失 + 总额归 0.0;db 插 1 行删 1 行 = 文件空(自洽)
+
+### 登记(后续)
+- @state 动画/热重载/Row 精确布局;`?` 回调内 Result 传播;rt_*/sci_* 轨(C 路径);counter(rt_* 语句级)SKIP;ES_NUMBER 吞小数点(Win32 控件行为)

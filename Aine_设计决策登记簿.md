@@ -307,6 +307,7 @@ D10 / D11（codegen / 移动端）影响 Phase 6，不阻塞 Phase 0-3
 | SD-14 | **注解即契约**(2026-11-29 用户裁决):注解容器插值与注解不符 = T3016 错误(Map set/insert 值 vs V;Vec push/insert/set 值 vs 元素);未注解容器 = 动态(V=Unknown 放行, __Val 承载) | _sd_probe2;mini_std | 🟢 已实现(双路) |
 | SD-15 | **包装即严格**(2026-11-29 用户裁决):Some/Ok/Err 携带载荷型(静态推断);意外双重包装 = T3004 + 一键修复建议(直接 return 值本身);Option&lt;Option&lt;T&gt;&gt; 经显式注解仍可表达 | _sd_probe w() | 🟢 已实现(静态) |
 | SD-16 | **UI 双模语义**(M7-R1 计划定稿):语句级 `ui{}` 控件块 — 控件句柄分配,Input/List 句柄注入具名 @global,Button 登记回调;解释执行 = 无头(不进循环),编译产物 = Win32 真窗口(块尾自动消息循环,AINE_UI_HEADLESS 退化);原语 get/set_text、listbox_* 两模一致;块尾提升规则(stmts+tail 双覆盖) | uiwidgets 真窗口实测;差分 68/125;cargo 183 | 🟢 已实现(双模对齐) |
+| SD-16b | **项级 UI 组件**(M7-R2 计划定稿):`ui Name { @state var…; render{} }` + `run_ui(Name)` — 状态结构 + Mutex 全局 + render thunk 状态槽,回调后重渲染;bind 派发前同步;匿名 Button 自由变量捕获(Box 注册表);`List(状态Vec) r =>` 逐行声明式;db 内建模块编译路径(JSONL 镜像,序列化器按 db.insert 引用按需发放);类型宇宙三遍式 collect + 未定义 Named→String;回调内 `?` = unwrap-or-exit、`go{}` = 同步块、FnBody Unit 尾收敛 | account_book 编译门 + 真窗口实测(添加/删除/总额归零);差分 68/125 零回归;cargo 184 | 🟢 已实现(双模对齐) |
 | SD-11 | 函数类型签名相等匹配;fn 项携带签名 | tf2_fnsig → T3005 | 🟢 已验证 |
 | SD-12 | 已知方法静态签名检查(T3012/T3013) | tg_method → T3013 | 🟢 已验证 |
 | M-4 | 元规则首例裁决:§25×D14 冲突,D14 胜(后定稿优先);废止流程四要素已入 01-总表 | SD-7 | 🟢 已应用 |

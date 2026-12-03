@@ -176,4 +176,32 @@ fn main() {
         assert!(gen.contains("__ui_on(\"on_add\", __cb_on_add);"), "缺回调登记");
         assert!(gen.contains("__ui_run();"), "缺 __ui_run");
     }
+
+    // ---- SD-16b: 项级组件发射冒烟 — 状态结构/render thunk/db 序列化器按需发放 ----
+
+    #[test]
+    fn rust_emit_account_book_component() {
+        let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "examples", "account_book.aine"].iter().collect();
+        let src = std::fs::read_to_string(&path).unwrap();
+        let lexed = Lexer::new(&src).lex();
+        let parsed = Parser::new(&lexed.tokens, "account_book.aine").parse_program();
+        let program = parsed.program.unwrap();
+        let gen = crate::rust_emit::emit_program(&program);
+        assert!(gen.contains("struct __St_AccountBook"), "缺状态结构");
+        assert!(gen.contains("fn __st_AccountBook()"), "缺状态访问器");
+        assert!(gen.contains("extern \"C\" fn __ui_render_AccountBook()"), "缺渲染 thunk");
+        assert!(gen.contains("fn __ui_comp_AccountBook()"), "缺组件入口");
+        assert!(gen.contains("let records = &mut st.records;"), "缺状态槽序言");
+        assert!(gen.contains("__ui_sync_AccountBook()"), "缺 bind 同步调用");
+        // db 序列化器按需: Record 被 db.insert 引用 → 发放; 未引用 struct → 不发
+        assert!(gen.contains("fn __db_json_Record("), "缺 Record 序列化器");
+        assert!(gen.contains("__db_insert(&\"records\".to_string(), &__db_json_Record"), "缺 insert 分派");
+        assert!(gen.contains("__db_query(&"), "缺 query 分派");
+        assert!(!gen.contains("fn __db_json_JsonValue"), "未引用 struct 不应发序列化器");
+        // 匿名回调站点(添加/删除) + 捕获结构(删除捕获 r)
+        assert!(gen.contains("extern \"C\" fn AccountBook_s0(cap: usize)"), "缺匿名回调站点");
+        assert!(gen.contains("__Cap_AccountBook_1 { r: "), "缺删除按钮捕获");
+        // Row 容器
+        assert!(gen.contains("__ui_row_begin(__ui_root());"), "缺行布局");
+    }
 }
