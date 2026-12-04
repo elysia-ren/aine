@@ -1,0 +1,11 @@
+// netgo.aine — SD-17 验收: http 编译路径 + go{} 真线程
+fn main() {
+    go {
+        print("线程: 并发跑通")
+    }
+    let r = http.get("http://127.0.0.1:8901/")
+    match r {
+        Ok(body) { print("http: " + body) }
+        Err(e) { print("http err: " + e) }
+    }
+}
