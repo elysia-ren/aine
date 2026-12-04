@@ -908,6 +908,58 @@ fn __ui_rerender() {
     if __ui_headless() { return; }
     unsafe { PostMessageW(*__UI_ROOT_WIN.get_or_init(|| std::sync::Mutex::new(0)).lock().unwrap(), 0x0400 + 7, 0, 0); }
 }
+
+// ===== SD-17: http 内建模块(std::net, 零外部依赖) =====
+// 镜像解释器 http_get: HTTP/1.0 连接关闭即响应尾, 状态行含 200 否则 Err
+fn __http_get(url: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let rest = url.strip_prefix("http://").ok_or_else(|| "仅支持 http:// URL".to_string())?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.find(':') {
+        Some(i) => (&hostport[..i], hostport[i + 1..].parse::<u16>().unwrap_or(80)),
+        None => (hostport, 80),
+    };
+    let addr = format!("{}:{}", host, port);
+    let mut stream = std::net::TcpStream::connect(&addr).map_err(|e| format!("连接失败 {}: {}", addr, e))?;
+    let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n", path, host);
+    stream.write_all(req.as_bytes()).map_err(|e| format!("发送失败: {}", e))?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).map_err(|e| format!("读取失败: {}", e))?;
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let status = text.lines().next().unwrap_or("").to_string();
+    if !status.contains("200") {
+        return Err(format!("HTTP {}", status));
+    }
+    match text.find("\r\n\r\n") {
+        Some(i) => Ok(text[i + 4..].to_string()),
+        None => Ok(text),
+    }
+}
+
+// ===== SD-17: go{} 真线程(detached spawn + main 退出 join) =====
+// 编译产物语义: go{} = 派生线程, 语句顺序非确定(与解释器顺序执行已登记分歧);
+// 捕获 = 快照(发射器预克隆元组 + move 闭包解构), 外部变量不受线程影响。
+// UI 回调体内的 go{} 保持同步块(extern "C" fn 内派生不安全)。
+static __GO_HANDLES: std::sync::OnceLock<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>> = std::sync::OnceLock::new();
+fn __go_spawn(f: Box<dyn FnOnce() + Send>) {
+    __GO_HANDLES
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .push(std::thread::spawn(move || f()));
+}
+fn __go_join_all() {
+    let mut m = match __GO_HANDLES.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    for h in m.drain(..) {
+        let _ = h.join();
+    }
+}
 fn __ui_run() {
     if __ui_headless() { return; }
     unsafe {
@@ -1572,17 +1624,29 @@ impl Emitter {
         };
         if f.sig.name == "main" && !matches!(self.cur_ret, RTy::Unit) {
             // 宿主 CLI 行为: main 返回值(如 Result)会被打印
-            let mut out = format!("fn __aine_main(){} {{\n", ret);
-            out.push_str(&self.block(&f.body, 1, BlockMode::FnBody));
+            // join 以独立语句块包裹 — FnBody 尾可能不带分号, 直接追加会撞 expected ;
+            let mut out = format!("fn __aine_main(){} {{\n    {{\n", ret);
+            out.push_str(&self.block(&f.body, 2, BlockMode::FnBody));
             // 主包装内同样补缺省尾(该分支提前 return, 走不到通用插入点)
             if f.body.tail.is_none() && !matches!(f.body.stmts.last(), Some(Stmt::Return(_))) {
                 out.push_str("    return ");
                 out.push_str(&default_value(&self.cur_ret));
                 out.push_str(";\n");
             }
+            out.push_str("    }\n");
+            // SD-17: go{} 真线程 — main 退出前 join 全部派生线程
+            out.push_str("    __go_join_all();\n");
             out.push_str("}\n\n");
             // 宿主 CLI(SD-13 后): 非 Unit 返回值恒打印(落空也返回缺省值)
             out.push_str("fn main() {\n    println!(\"{}\", __aine_main().__disp());\n}\n\n");
+            return out;
+        }
+        // SD-17: Unit main 的 join 收敛点(独立语句块包裹, 尾表达式无分号也不撞)
+        if f.sig.name == "main" {
+            let mut out = format!("fn main(){} {{\n    {{\n", ret);
+            out.push_str(&self.block(&f.body, 2, BlockMode::FnBody));
+            out.push_str("    }\n");
+            out.push_str("    __go_join_all();\n}\n\n");
             return out;
         }
         let mut out = format!("fn {}({}){} {{\n", name, params.join(", "), ret);
@@ -1941,6 +2005,10 @@ impl Emitter {
                                 _ => RTy::Res(Box::new(RTy::Unit), Box::new(RTy::Str)),
                             };
                         }
+                        // SD-17: http 内建模块返回型
+                        if name == "http" {
+                            return RTy::Res(Box::new(RTy::Str), Box::new(RTy::Str));
+                        }
                     }
                     match field.as_str() {
                         "iter" | "filter" | "cloned" | "collect" => return self.infer(base),
@@ -2275,6 +2343,35 @@ impl Emitter {
                 }
                 b.push_str("}");
                 b
+            }
+            // SD-17: go{} 真线程(非 UI 上下文) — 快照捕获元组 + move 闭包解构,
+            // 外部变量不受线程影响(与解释器顺序执行的顺序分歧已登记)
+            Expr::Go { block, .. } if self.ui_st_fields.is_empty() => {
+                let mut bound = Vec::new();
+                let mut free = Vec::new();
+                self.free_idents_block(block, &mut bound, &mut free);
+                let mut caps: Vec<(String, RTy)> = Vec::new();
+                for f in free {
+                    if self.fns.contains_key(&f) { continue; }
+                    if self.globals.contains_key(&f) { continue; }
+                    if crate::hir::BUILTIN_GLOBALS.contains(&f.as_str()) { continue; }
+                    if f == "db" || f == "http" || f == "json" { continue; }
+                    let t = self.infer(&Expr::Ident { name: f.clone(), span: crate::token::Span::new(0, 0) });
+                    if matches!(t, RTy::Unknown) { continue; }
+                    caps.push((f, t));
+                }
+                let mut s = String::new();
+                if caps.is_empty() {
+                    s.push_str("__go_spawn(Box::new(move || {\n");
+                } else {
+                    let names: Vec<String> = caps.iter().map(|(f, _)| esc_name(f).clone()).collect();
+                    let clones: Vec<String> = caps.iter().map(|(f, _)| format!("{}.clone()", esc_name(f))).collect();
+                    s.push_str(&format!("let __go_c = ({});\n", clones.join(", ")));
+                    s.push_str(&format!("__go_spawn(Box::new(move || {{\n    let ({}) = __go_c;\n", names.join(", ")));
+                }
+                s.push_str(&self.block(block, 1, BlockMode::Stmt));
+                s.push_str("}));");
+                s
             }
             Expr::Go { .. } => "/* go: 占位 */".into(),
             Expr::UiOp { block, .. } => self.ui_block_expr(block),
@@ -3392,6 +3489,14 @@ impl Emitter {
                     }
                     "delete" => format!("__db_delete(&{}, &({}).__disp())", a0, a1),
                     _ => format!("/* db 无方法 {} */()", mname),
+                };
+            }
+            // SD-17: http 内建模块(std::net 零依赖)
+            if name == "http" {
+                let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                return match mname {
+                    "get" => format!("__http_get(&{})", a0),
+                    _ => format!("/* http 无方法 {} */()", mname),
                 };
             }
         }

@@ -1938,3 +1938,22 @@ account_book.aine(设计定稿 §69 全形态)编译端到端:项级 `ui Name { 
 
 ### 登记(后续)
 - @state 动画/热重载/Row 精确布局;`?` 回调内 Result 传播;rt_*/sci_* 轨(C 路径);counter(rt_* 语句级)SKIP;ES_NUMBER 吞小数点(Win32 控件行为)
+
+## SD-17:编译缺口三连 — 一键构建 / http 编译路径 / go{} 真线程 — 完成 ✅(2026-12-01)
+
+用户指令"把这几个编译缺口补上"的四项之三(第四项 fixpoint 验证并行进行)。
+
+### SD-17 语义(05-补遗定稿)
+1. **`aine build-rust <file> [-o exe]`**:Rust 路径一键构建。发射门禁公共段抽取为 `rust_emit_gated`(lex/parse/resolve/typeck 全过才发射,与 run/rust 同门禁)→ `build/<stem>_gen.rs` → rustc(--edition 2021,/STACK:16MB)→ exe。
+2. **http.get 编译路径**:PRELUDE `__http_get` 用 std::net TCP(**零外部依赖**,裸 rustc 约束不变),字节镜像解释器 http_get。`?` 直接解包(Res 型)。
+3. **`go{}` 真线程**(编译产物):`__go_spawn`(std::thread)+ main 退出 `__go_join_all()`。捕获 = 快照:自由变量扫描 → 预克隆元组 `let __go_c = (x.clone(),…)` + move 闭包解构——线程用快照,外部不受影响。**已登记分歧**:编译产物语句顺序非确定,解释器顺序执行。UI 回调体内 `go{}` 保持同步块。**join 以独立语句块包裹**——直接追加撞 FnBody 无分号尾(`expected ;, found __go_join_all`,_wv7/8/A 回归实测)。
+
+### 实现坑
+- FnBody 尾表达式无分号:join 直接追加在 `return out.clone()` 型尾后撞号——独立块 `{\n body \n}` 包裹修正(回归实测后修)
+- go 捕获冒烟测试初版 go 块未引用外部变量——捕获路径实际未触发,测试需真引用
+
+### 测试与验证
+- cargo **186**(+2 冒烟:快照捕获元组/解构、join 独立块包裹、Unit main 尾表达式防撞号)
+- 差分 **68/125** 零回归;parse_diff 13/13
+- 端到端:`aine build-rust netgo.aine` 单命令出 exe;go 线程并发打印;http.get 从真实 HTTP 服务取回响应体
+- 自举 fixpoint(M6 预验证):原生 transpiler 编译自身 → 自举编译器 → 再编译 hello 对比双层产物——C 版全量自举链 O(n²) 字符串累积已知慢路径,后台运行中(结果待补)

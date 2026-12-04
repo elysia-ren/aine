@@ -204,4 +204,46 @@ fn main() {
         // Row 容器
         assert!(gen.contains("__ui_row_begin(__ui_root());"), "缺行布局");
     }
+
+    // ---- SD-17: build-rust / http / go{} 真线程 发射冒烟 ----
+
+    #[test]
+    fn rust_emit_sd17_http_and_go_threads() {
+        let src = concat!(
+            "fn work(n: i32) {\n",
+            "    print(n)\n",
+            "}\n",
+            "fn main() {\n",
+            "    let count = 7\n",
+            "    let tag = \"t\"\n",
+            "    go { work(count) }\n",
+            "    let r = http.get(\"http://127.0.0.1:1/x\")\n",
+            "    print(tag)\n",
+            "}"
+        );
+        let lexed = Lexer::new(src).lex();
+        let parsed = Parser::new(&lexed.tokens, "netgo.aine").parse_program();
+        let gen = crate::rust_emit::emit_program(&parsed.program.unwrap());
+        // go{} 真线程: 快照捕获元组 + spawn
+        assert!(gen.contains("let __go_c = (count.clone());"), "缺 go 快照捕获");
+        assert!(gen.contains("__go_spawn(Box::new(move || {"), "缺 spawn");
+        assert!(gen.contains("let (count) = __go_c;"), "缺捕获解构");
+        // http.get → __http_get, ? 解包链
+        assert!(gen.contains("__http_get(&"), "缺 http 分派");
+        // main 尾 join(独立语句块包裹)
+        assert!(gen.contains("__go_join_all();"), "缺 join 收敛");
+        assert!(gen.contains("    }\n    __go_join_all();"), "join 需独立块防尾表达式撞号");
+    }
+
+    #[test]
+    fn rust_emit_unit_main_join_wrapped() {
+        // Unit main + 尾表达式: join 须独立块(此前回归: expected ;, found __go_join_all)
+        let src = "fn main() {\n    let a = 1\n    print(a)\n}";
+        let lexed = Lexer::new(src).lex();
+        let parsed = Parser::new(&lexed.tokens, "u.aine").parse_program();
+        let gen = crate::rust_emit::emit_program(&parsed.program.unwrap());
+        assert!(gen.contains("__go_join_all();"), "缺 join");
+        // join 前必须有一个独立块关闭(防止裸尾表达式撞号)
+        assert!(gen.contains("    }\n    __go_join_all();"), "join 未包裹独立块");
+    }
 }

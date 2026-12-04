@@ -151,6 +151,15 @@ fn main() -> ExitCode {
             }
             run_rust_emit(&args[1])
         }
+        "build-rust" => {
+            // SD-17: Rust 路径一键构建 — 发射 + rustc → exe
+            if args.len() < 2 {
+                eprintln!("error: aine build-rust 需要一个文件路径");
+                return ExitCode::FAILURE;
+            }
+            let out = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1).cloned());
+            run_build_rust(&args[1], out.as_deref())
+        }
         "build" => {
             if args.len() < 2 {
                 eprintln!("error: aine build 需要一个文件路径");
@@ -244,11 +253,22 @@ fn run_lex(path: &str) -> ExitCode {
 }
 
 fn run_rust_emit(path: &str) -> ExitCode {
+    match rust_emit_gated(path) {
+        Ok(src) => {
+            print!("{}", src);
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+/// D16 发射门禁公共段: lex/parse/resolve/typeck 全过才发射, 否则 Err
+fn rust_emit_gated(path: &str) -> Result<String, ()> {
     let source = match load_source(path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {}", e);
-            return ExitCode::FAILURE;
+            return Err(());
         }
     };
     let lexed = Lexer::new(&source).lex();
@@ -256,20 +276,20 @@ fn run_rust_emit(path: &str) -> ExitCode {
         for d in &lexed.diagnostics.diagnostics {
             eprint!("{}", render(d, &source, path));
         }
-        return ExitCode::FAILURE;
+        return Err(());
     }
     let parsed = Parser::new(&lexed.tokens, path).parse_program();
     if parsed.diagnostics.has_errors() {
         for d in &parsed.diagnostics.diagnostics {
             eprint!("{}", render(d, &source, path));
         }
-        return ExitCode::FAILURE;
+        return Err(());
     }
     let mut program = parsed.program.unwrap();
     let mod_dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
     if let Err(e) = aine::resolve_file_modules(&mut program, &mod_dir) {
         eprintln!("error: {}", e);
-        return ExitCode::FAILURE;
+        return Err(());
     }
     // W54-h: rust 发射与 run 同门禁 — resolve + typeck 错误程序拒绝发射
     let resolver = Resolver::new(&lexed.tokens);
@@ -278,7 +298,7 @@ fn run_rust_emit(path: &str) -> ExitCode {
         for d in &resolved.diagnostics.diagnostics {
             eprint!("{}", render(d, &source, path));
         }
-        return ExitCode::FAILURE;
+        return Err(());
     }
     let checker = TypeChecker::new(&resolved.program, &resolved.resolution, &lexed.tokens);
     let typeck = checker.check();
@@ -286,10 +306,53 @@ fn run_rust_emit(path: &str) -> ExitCode {
         for d in &typeck.diagnostics.diagnostics {
             eprint!("{}", render(d, &source, path));
         }
+        return Err(());
+    }
+    Ok(aine::rust_emit::emit_program(&program))
+}
+
+/// SD-17: build-rust — 发射 + rustc 一键到 exe
+fn run_build_rust(path: &str, out: Option<&str>) -> ExitCode {
+    let src = match rust_emit_gated(path) {
+        Ok(s) => s,
+        Err(_) => return ExitCode::FAILURE,
+    };
+    let src_path = std::path::Path::new(path);
+    let stem = src_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "app".into());
+    let build_dir = src_path.parent().unwrap_or(std::path::Path::new(".")).join("build");
+    if let Err(e) = std::fs::create_dir_all(&build_dir) {
+        eprintln!("error: 创建 build 目录失败: {}", e);
         return ExitCode::FAILURE;
     }
-    print!("{}", aine::rust_emit::emit_program(&program));
-    ExitCode::SUCCESS
+    let gen_path = build_dir.join(format!("{}_gen.rs", stem));
+    if let Err(e) = std::fs::write(&gen_path, &src) {
+        eprintln!("error: 写 {} 失败: {}", gen_path.display(), e);
+        return ExitCode::FAILURE;
+    }
+    let exe_path = match out {
+        Some(o) => std::path::PathBuf::from(o),
+        None => src_path.parent().unwrap_or(std::path::Path::new(".")).join(format!("{}.exe", stem)),
+    };
+    println!("发射 {} → rustc → {}", gen_path.display(), exe_path.display());
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021"])
+        .arg("-C")
+        .arg("link-args=/STACK:16777216")
+        .arg("-o")
+        .arg(&exe_path)
+        .arg(&gen_path)
+        .status();
+    match status {
+        Ok(st) if st.success() => {
+            println!("构建完成: {}", exe_path.display());
+            ExitCode::SUCCESS
+        }
+        Ok(_) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: 无法启动 rustc(是否已安装?): {}", e);
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_ast(path: &str) -> ExitCode {
