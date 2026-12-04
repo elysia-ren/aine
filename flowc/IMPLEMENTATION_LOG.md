@@ -1957,3 +1957,7 @@ account_book.aine(设计定稿 §69 全形态)编译端到端:项级 `ui Name { 
 - 差分 **68/125** 零回归;parse_diff 13/13
 - 端到端:`aine build-rust netgo.aine` 单命令出 exe;go 线程并发打印;http.get 从真实 HTTP 服务取回响应体
 - 自举 fixpoint(M6 预验证):原生 transpiler 编译自身 → 自举编译器 → 再编译 hello 对比双层产物——C 版全量自举链 O(n²) 字符串累积已知慢路径,后台运行中(结果待补)
+
+## SD-18 自举工具链复活轮(2026-12-04)
+
+7 个冻结在 W48/W54-g 前的自举工具链文件(pkg_tool/fmt_tool/ide/compiler_service/mini24/25/26)双路径全断 → 全部复活。核心语义裁决:值位块尾 if-else = 分支值为块值(宿主 exec_block 提升 + 末句不进语句循环防副作用双执行;alee SIf 臂走 _mv 形态;Rust 发射器既有尾随 If 提升对齐)。alee 三族修复:strcmp 捷径 op 过滤(教训:守卫链末项 `">"` 丢 `=` 笔误,自测 case6 首曝——算符链要有单测)、push 外层 match 补 EField 臂(ps[0].name 右值取址)、c_stmt 死重块删除(历史双插,遮蔽重声明 C 拒编)。D16 五族:main join 前置(吞尾值)、用户类型 __Disp 全谱(可满足性门控)、__val_get/or/len/idx 动态遍历、标量 Map From 全族、嵌套 map 变量混装检测(扫描期 Unknown + Map.new() 变量名)。工具链同步:内联类型块(Token.line + SReturn(Expr))按 transpiler 现行形状补齐;compiler_service 死 AVal 三件套删除 + 谎言注解撤除;pkg_tool toml_get CRLF trim;mini26 构造位改形。回归:差分 74/0(68→74,+6 语料)、HOST_SKIP 57→51、parse_diff 13/13、cargo 186、transpiler 自测 32 案全绿、七文件宿主 rc=0。余项:C 路径 ide/compiler_service/mini24/mini26 的深层发射族(al_opt 传参/Stmt 显示/AVal 操作数/rt 回调签名)登记续作。

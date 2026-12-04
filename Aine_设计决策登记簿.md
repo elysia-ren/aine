@@ -309,6 +309,7 @@ D10 / D11（codegen / 移动端）影响 Phase 6，不阻塞 Phase 0-3
 | SD-16 | **UI 双模语义**(M7-R1 计划定稿):语句级 `ui{}` 控件块 — 控件句柄分配,Input/List 句柄注入具名 @global,Button 登记回调;解释执行 = 无头(不进循环),编译产物 = Win32 真窗口(块尾自动消息循环,AINE_UI_HEADLESS 退化);原语 get/set_text、listbox_* 两模一致;块尾提升规则(stmts+tail 双覆盖) | uiwidgets 真窗口实测;差分 68/125;cargo 183 | 🟢 已实现(双模对齐) |
 | SD-16b | **项级 UI 组件**(M7-R2 计划定稿):`ui Name { @state var…; render{} }` + `run_ui(Name)` — 状态结构 + Mutex 全局 + render thunk 状态槽,回调后重渲染;bind 派发前同步;匿名 Button 自由变量捕获(Box 注册表);`List(状态Vec) r =>` 逐行声明式;db 内建模块编译路径(JSONL 镜像,序列化器按 db.insert 引用按需发放);类型宇宙三遍式 collect + 未定义 Named→String;回调内 `?` = unwrap-or-exit、`go{}` = 同步块、FnBody Unit 尾收敛 | account_book 编译门 + 真窗口实测(添加/删除/总额归零);差分 68/125 零回归;cargo 184 | 🟢 已实现(双模对齐) |
 | SD-17 | **编译缺口三连**(2026-12-01 定稿):① `aine build-rust` 一键构建(发射门禁→gen.rs→rustc→exe);② http.get 编译路径(PRELUDE `__http_get` std::net 零依赖,字节镜像解释器);③ `go{}` 真线程(spawn + main 退出 join;捕获 = 快照元组;语句顺序非确定为已登记分歧;UI 回调体内保持同步;join 独立块包裹防尾撞号) | netgo 一键构建 + go 并发打印 + http 真服务取回;差分 68/125 零回归;cargo 186 | 🟢 已实现 |
+| SD-18 | **自举工具链复活 + 值位块尾 if-else**(2026-12-04 定稿):块无尾且末句为带 else 的 if-else → 分支值即块值(宿主 Unit 恒真 / C 恒 0 / Rust 尾随 If 提升三分裂的裁决);strcmp 捷径 op 过滤;push EField 臂;alee 死重块清除;7 文件内联块同步(W48/W54-g 补课);D16 join 前置 + 用户类型 __Disp 全谱 + __Val 动态遍历 + 嵌套 map 混装检测 | 差分 74/125 零败(68→74);parse_diff 13/13;cargo 186;六件 D16 三方一致 | 🟢 已实现 |
 | SD-11 | 函数类型签名相等匹配;fn 项携带签名 | tf2_fnsig → T3005 | 🟢 已验证 |
 | SD-12 | 已知方法静态签名检查(T3012/T3013) | tg_method → T3013 | 🟢 已验证 |
 | M-4 | 元规则首例裁决:§25×D14 冲突,D14 胜(后定稿优先);废止流程四要素已入 01-总表 | SD-7 | 🟢 已应用 |

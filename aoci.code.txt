@@ -17,7 +17,7 @@ Aine_Std_Lib_Reference.md[SL6L]: F:Standard library reference for builtin functi
 Aine_Type_System.md[SC5S]: F:Documents the type system: primitives, containers, Option/Result, and annotations | R:- | A:- | S:-
 Aine_UI_Guide.md[SC4S]: F:User guide for the declarative ui{} surface and widget set | R:- | A:- | S:-
 Aine_自举路线图.md[SM6M]: F:Bootstrap roadmap tracking the M1-M6 self-hosting milestones | R:- | A:- | S:-
-Aine_设计决策登记簿.md[SB8M]: F:The canonical design decision registry: D-numbered decisions and SD-1..SD-17 semantic rulings with evidence and status | R:code:docs/audit/05-语义定稿补遗.md | A:- | S:Every semantic ruling lands here first and is append-only; SD-16/16b UI dual-mode and item-level components, SD-17 build-rust/http/go-threads added 2026-12; the frozen spec body never carries rulings (M-5 three-object split)
+Aine_设计决策登记簿.md[SB8M]: F:The canonical design decision registry: D-numbered decisions and SD-1..SD-18 semantic rulings with evidence and status | R:code:docs/audit/05-语义定稿补遗.md | A:- | S:Append-only; SD-18 (2026-12) registers the block-final if-else value ruling plus the toolchain-revival emitter repairs; the frozen spec body never carries rulings (M-5 three-object split)
 Aine_语法优化清单.md[SB3T]: F:Backlog list of proposed syntax optimizations | R:- | A:- | S:-
 The_Aine_Book.md[SL5L]: F:The Aine Book tutorial, chapters 1-15 through SQLite/HTTP, with runnable examples | R:code:Aine_Language_Reference.md | A:- | S:-
 alee_body_block.txt[XV2T]: F:Root-level scratch extract of the alee.aine match-arm body emission block from the W53 SReturn flattening round | R:code:flowc/examples/alee.aine | A:- | S:Root-level W53 scratch extract; not a build input
@@ -52,7 +52,7 @@ GRAMMAR.ebnf[SM6S]: F:Machine-checkable EBNF grammar asset (P0-3 deliverable A4)
 01-语义规则总表.md[SG8L]: F:The semantic rules ledger: ~70 rules across 9 domains with 9-field closure, maturity ratings, and meta-rules M1-M6 | R:code:docs/audit/05-语义定稿补遗.md | A:- | S:Domain F now carries SD-16/SD-16b governing entries (UI dual-mode, statement-level and item-level implemented); M-4 and its abolition process live in section 0
 02-问题与风险清单.md[SG7M]: F:Problem ledger W1-W54 and structural-risk register R1-R05 with disposition status | R:code:docs/audit/01-语义规则总表.md | A:- | S:W54-d and W54-d2 closed 2026-11/12 (differential 68/125); remaining UI items are registered non-differential (animation/hot-reload/rt_* track)
 03-验证基准.md[SQ4T]: F:Verification baseline: differential infrastructure inventory and corpus-gap register | R:code:flowc/conformance/parse_diff.sh | A:- | S:-
-05-语义定稿补遗.md[SM8S]: F:Full text of SD-1..SD-17 semantic rulings including the user-ratified trio, SD-16/16b UI runtime and SD-17 build-rust/http/go-threads | R:code:Aine_设计决策登记簿.md | A:- | S:SD-17: build-rust one-shot command, http.get via zero-dep std::net, go{} as real thread with snapshot-capture tuple and registered ordering divergence; join wrapped in独立 statement block (FnBody tail has no semicolon)
+05-语义定稿补遗.md[SM8M]: F:Full text of SD-1..SD-18 semantic rulings including the user-ratified trio, SD-16/16b UI runtime, SD-17 build-rust/http/go-threads, and SD-18 toolchain revival | R:code:Aine_设计决策登记簿.md | A:- | S:SD-18 rules the block-final if-else (with else) value lift across host/C/Rust and records the strcmp-guard typo lesson: minimal operator chains need pinned tests
 06-外部审读核查.md[SQ4T]: F:Verification record of the external (DeepSeek) spec review: all 20 claims checked dual-path, 10 confirmed | R:code:docs/audit/02-问题与风险清单.md | A:- | S:-
 07-专项审计核查.md[SQ4T]: F:Verification record of the second specialized audit: all 7 P0 claims confirmed and fixed | R:code:docs/audit/02-问题与风险清单.md | A:- | S:-
 
@@ -63,7 +63,7 @@ GRAMMAR.ebnf[SM6S]: F:Machine-checkable EBNF grammar asset (P0-3 deliverable A4)
 .gitignore[XV3T]: F:flowc-level ignore list covering target dirs, generated C, and tool outputs | R:- | A:- | S:*.c/*.exe hide transpiler output from git
 Aine_Std_Lib_Reference.md[SL6L]: F:flowc-local copy of the standard library reference | R:code:Aine_Std_Lib_Reference.md | A:- | S:Byte-identical duplicate of the root-level file (same content hash)
 Cargo.toml[XV4T]: F:Crate manifest for the aine binary and library (lexer/parser/resolve/typeck/interp/IDE) | R:- | A:- | S:-
-IMPLEMENTATION_LOG.md[SO6L]: F:Session-by-session implementation log recording every campaign, commit, and regression gate | R:code:docs/audit/02-问题与风险清单.md | A:- | S:SD-17 section records the FnBody-tail-vs-join and go-capture-test pitfalls; UI sections record layout-cursor/GetClientRect/handle-vs-hwnd/grep -c pitfalls
+IMPLEMENTATION_LOG.md[SO6L]: F:Session-by-session implementation log recording every campaign, commit, and regression gate | R:code:docs/audit/02-问题与风险清单.md | A:- | S:SD-18 section records the trailing-if double-exec, join-swallows-tail, guard typo, and shadowed-redecl C-emitter pitfalls; differential 74/0 with six revived corpora
 fnret_test.aine[TQ2T]: F:Fn return semantics probe (root fixture) | R:- | A:- | S:-
 mk_probe2.aine[TQ2T]: F:W47 minimal repro generator (push temp lifetime in statement expressions) | R:- | A:- | S:-
 models.example.toml[XV3T]: F:Template for models.toml (LLM vendor API keys; real file gitignored) | R:- | A:- | S:Never commit real models.toml
@@ -127,7 +127,7 @@ _wvC.aine[TQ2T]: F:W54 main-return differential probe variant C | R:code:flowc/c
 _wv_min.aine[TQ2T]: F:Minimal W54 main-return probe (return Ok(()) only) | R:code:flowc/conformance/rust_diff.py | A:- | S:-
 account_book.aine[EB4S]: F:Complete account-book example from spec section 69 validating lexer coverage of full application code | R:- | A:- | S:Depends on sqlite/ui std modules; differential host-skip
 alcollect.aine[DB5M]: F:Selfhost top-level info collector building enum/fn/var tables for the compiler chain | R:code:flowc/examples/alee.aine | A:- | S:-
-alee.aine[DB8L]: F:The selfhost C code emitter (Aine to C): types, statements, expressions, and the runtime preamble | R:code:flowc/examples/alparse.aine | A:- | S:Frozen at D16 (C backend); dual-path verification obligation retained
+alee.aine[DB8L]: F:The selfhost C code emitter (Aine to C): types, statements, expressions, and the runtime preamble | R:code:flowc/examples/alparse.aine | A:- | S:SD-18: value-position match arms ending in SIf-with-else emit the _mv control-flow form; strcmp and char shortcuts are op-filtered; the outer push-arg match gained the EField arm; a duplicated arm block was removed
 alinterp.aine[DB8L]: F:The Aine-written tree-walking interpreter for parsed programs (the M3-verification subject) | R:code:flowc/examples/alparse.aine | A:- | S:Rust differential PASS (fc72624); ai_globals stored via @global
 allex.aine[DB5M]: F:Bootstrap tokenizer producing the Token stream (kind/text/line) for the selfhost parser | R:code:flowc/examples/alparse.aine | A:- | S:-
 allmod.aine[TB2T]: F:Multi-module aggregation entry for the selfhost chain | R:- | A:- | S:-
@@ -148,7 +148,7 @@ captest.aine[TQ2T]: F:Capture semantics probe (W44) | R:- | A:- | S:-
 clonetest.aine[TQ3T]: F:Clone semantics probe | R:- | A:- | S:-
 closuretest.aine[TQ3T]: F:Closure call probe (W44 v1: fn-as-value and designator alias) | R:- | A:- | S:-
 coltest2.aine[TQ2T]: F:Collection mutation probe (push/insert/remove on Vec) | R:- | A:- | S:-
-compiler_service.aine[EI6L]: F:Tooling Protocol service loop implementation per the frozen IDE architecture | R:code:flowc/docs/protocol/methods.md | A:- | S:Method coverage tracked in flowc/docs/protocol/README.md
+compiler_service.aine[EI6L]: F:Tooling Protocol service loop implementation per the frozen IDE architecture | R:code:flowc/docs/protocol/methods.md | A:- | S:Dead AVal trio removed and annotation lies dropped (SD-15 unannotated = dynamic); json_decode flows ride the D16 dynamic-value traversal; state kept in parallel arrays by design
 cons.aine[TQ4T]: F:Cross-domain consistency corpus: bool/u8..f64/Vec.set-insert-remove/Map.get in 31 lines | R:- | A:- | S:Dual-path byte-diff fixture (CRLF-normalized)
 counter.aine[EU4T]: F:Graphical counter exe demo using @global and ui{} with the self-drawn runtime | R:- | A:- | S:-
 diag_demo.aine[TO4T]: F:Diagnostic-quality acceptance demo: five error classes each with position, plain-language cause, and suggestion | R:- | A:- | S:-
@@ -163,11 +163,11 @@ esctest6.aine[TQ2T]: F:Escape-sequence edge probe 6 | R:- | A:- | S:-
 esctest7.aine[TQ2T]: F:Escape-sequence edge probe 7 | R:- | A:- | S:-
 fib.aine[TB3T]: F:Recursive fib with f-string print; gate corpus for every backend | R:- | A:- | S:-
 fieldtest.aine[TM2T]: F:Struct field access probe | R:- | A:- | S:-
-fmt_tool.aine[XQ5M]: F:Aine source formatter tool | R:- | A:- | S:-
+fmt_tool.aine[XQ5M]: F:Aine source formatter tool with an idempotency self-check | R:- | A:- | S:Revived SD-18: inline types block synced (Token.line, SReturn(Expr)); differential corpus member with byte-identical host and D16 output
 hello.aine[TB2T]: F:Hello-world gate corpus exercising if/else, for, f-string, and fn call | R:- | A:- | S:-
 hostparsetest.aine[TQ3T]: F:Host parse behavior probe | R:- | A:- | S:-
 hotest.aine[TQ2T]: F:Fn-as-value probe: apply(f, a, b) calling a fn-typed parameter | R:- | A:- | S:-
-ide.aine[EI7L]: F:The Aine-written IDE prototype (self-hosting IDE milestone) | R:code:flowc/docs/AINE_IDE_ARCH.md | A:- | S:-
+ide.aine[EI7L]: F:The Aine-written IDE prototype (self-hosting IDE milestone), C-path only via the rt_* runtime | R:code:flowc/docs/AINE_IDE_ARCH.md | A:- | S:Host-gated by design (rt_window lives in the C runtime); inline types block synced to canonical shapes so the transpiler accepts it again
 idxtest.aine[TQ2T]: F:Index assignment and compound-assign probe (v[0]=99, v[1]+=1) | R:- | A:- | S:-
 iotest.aine[TQ4T]: F:Std IO round-trip probe (write/append/exists/read) | R:- | A:- | S:-
 isdbg.aine[TQ2T]: F:Interpreter debug probe 1 | R:- | A:- | S:-
@@ -187,9 +187,9 @@ mapt.aine[TQ3T]: F:Map persistence probe (set then get, SD-9 Option display) | R
 matchtest.aine[TQ3T]: F:Match variant probe (Color/Shape enums with payload binding) | R:- | A:- | S:-
 mini1.aine[TQ2T]: F:Minimal repro probe 1 | R:- | A:- | S:-
 mini2.aine[TQ2T]: F:Minimal repro probe 2 (Result main with Err value and match arms) | R:- | A:- | S:-
-mini24.aine[TQ4S]: F:Selfhost AST-copy mini program 24 (own parser/enum copies) | R:- | A:- | S:-
-mini25.aine[TQ4S]: F:Selfhost AST-copy mini program 25 | R:- | A:- | S:-
-mini26.aine[TQ4S]: F:Selfhost AST-copy mini program 26 | R:- | A:- | S:-
+mini24.aine[TQ4S]: F:Selfhost AST-copy mini program 24 (parser-stage corpus) | R:- | A:- | S:Revived SD-18 via inline-block sync; exercises user-enum __Disp in the D16 path
+mini25.aine[TQ4S]: F:Selfhost AST-copy mini program 25 (parser-stage corpus) | R:- | A:- | S:Revived SD-18; differential corpus member
+mini26.aine[TQ4S]: F:Selfhost AST-copy mini program 26 (parser-stage corpus) | R:- | A:- | S:Revived SD-18; its SReturn construction site was updated to the Expr payload shape (echo test prints Some(EStr(zzz)) on every path)
 mini3.aine[TQ2T]: F:Minimal repro probe 3 | R:- | A:- | S:-
 mini30.aine[TQ2T]: F:Minimal repro probe 30 | R:- | A:- | S:-
 mini31.aine[TQ2T]: F:Minimal repro probe 31 | R:- | A:- | S:-
@@ -209,7 +209,7 @@ parsetest3.aine[TQ4S]: F:Parse fixture 3 with selfhost AST copies | R:- | A:- | 
 parsetest4.aine[TQ4S]: F:Parse fixture 4 with selfhost AST copies | R:- | A:- | S:-
 parsetest5.aine[TQ4S]: F:Parse fixture 5 with selfhost AST copies | R:- | A:- | S:-
 parsetest6.aine[TQ4S]: F:Parse fixture 6 with selfhost AST copies | R:- | A:- | S:-
-pkg_tool.aine[XQ5M]: F:Package management tool | R:- | A:- | S:-
+pkg_tool.aine[XQ5M]: F:Package management tool building an example project from aine.toml to C | R:- | A:- | S:toml_get trims CR (CRLF fixtures); builds examples/myapp to 42KB C; three-path agreement on host, C, and D16
 plustest.aine[TQ2T]: F:Plus operator probe | R:- | A:- | S:-
 probe_2p.aine[TQ2T]: F:Two-parser differential probe | R:- | A:- | S:-
 probe_dir.aine[TQ3T]: F:Directory-split probe (string slice to isolate a directory prefix) | R:- | A:- | S:-
@@ -265,7 +265,7 @@ diagnostics.rs[SO7M]: F:Diagnostic code registry (F1 lexer/P2 parser/N3 names/T3
 fmt.rs[XQ6L]: F:Source formatter (aine fmt): token-preserving pretty printer | R:code:flowc/src/ast.rs | A:- | S:-
 hir.rs[CB6M]: F:HIR item definitions and resolution-aware lowering helpers | R:code:flowc/src/resolve.rs | A:- | S:HirItem::Enum carries variant payload types (added for SD-10 pattern-binding propagation)
 http.rs[IN3T]: F:http_request builtin implementation over the network stack | R:code:flowc/src/interp.rs | A:- | S:-
-interp.rs[RB9L]: F:The reference tree-walking interpreter (M-5 ground truth): eval, control flow, containers, closures, builtins, and the SD-16 headless UI model | R:code:flowc/src/typeck.rs | A:- | S:ui_decl_stmts/ui_decl_expr walk widget blocks declaratively (stmts+tail; Window trailing block recursed) assigning handles and injecting into named @globals; UI primitives are a headless model (ui_texts/ui_lists) — semantics match the compiled real-window mode; SD-13 fall-through default preserves non-Unit tail_val; defer LIFO on all exits
+interp.rs[RB9L]: F:The reference tree-walking interpreter (M-5 ground truth): eval, control flow, containers, closures, builtins, and the SD-16 headless UI model | R:code:flowc/src/typeck.rs | A:- | S:SD-18: a block with no tail whose last statement is an if-with-else lifts to the branch value (the last statement is excluded from the stmt loop to avoid double execution); AST unchanged so parse_diff stays byte-stable
 interp_tests.rs[TB6L]: F:Cargo-hosted interpreter tests (183 assertions across language, std, and SD-16 headless UI behavior) | R:code:flowc/src/interp.rs | A:- | S:ui_headless_handles_bind_globals mirrors uiwidgets (handles land in @globals); ui_headless_primitive_roundtrip covers get/set_text and listbox add/selected/clear
 json.rs[KB6L]: F:JSON encode/decode over the host Value model (escape table, recursive descent parser) | R:code:flowc/src/interp.rs | A:- | S:decode maps null to Option{some:false} (displays as None)
 lexer.rs[CD7L]: F:Host lexer producing the Token stream with kind/text/line and diagnostics | R:code:flowc/src/ast.rs | A:- | S:Tokens carry line numbers (W48); scientific-notation literals scanned since W48
@@ -276,7 +276,7 @@ parser.rs[DB9L]: F:Pratt parser (1750 lines) producing the host AST: binding-pow
 parser_tests.rs[TB5M]: F:Cargo-hosted parser tests covering syntax acceptance and rejection | R:code:flowc/src/parser.rs | A:- | S:-
 profile.rs[XO3T]: F:Profile subcommand support (phase timing/statistics) | R:- | A:- | S:-
 resolve.rs[DB8L]: F:Name resolution producing the Resolution (bindings map) and HIR consumed by typeck | R:code:flowc/src/hir.rs | A:- | S:Module inlining via load_source text-expansion happens before this stage (W52 lesson: inlined blocks may carry module declarations)
-rust_emit.rs[DB9L]: F:D16 primary delivery backend: the Rust emitter to rustc-compilable sources with the PRELUDE runtime incl. SD-16/16b UI+db and SD-17 http/threads layers | R:code:flowc/src/typeck.rs | A:- | S:PRELUDE __ui_* runtime, __db_* JSONL mirror, __http_get (std::net) and __go_spawn/__go_join_all (threads, snapshot-capture tuple, join in own block at main exit); emit_component state struct/render thunk/capture sites; three-pass type-universe collect; differential 68/125
+rust_emit.rs[DB9L]: F:D16 primary delivery backend: the Rust emitter to rustc-compilable sources with the PRELUDE runtime incl. UI+db, http and thread layers | R:code:flowc/src/typeck.rs | A:- | S:SD-18: main join moved before the tail expression (the block-wrap swallowed tail values); user-type __Disp generation gated by payload satisfiability; dynamic-value traversal helpers and a scalar-map From family; nested-map mixed-value detection keyed on Map.new() variable names
 token.rs[CB6M]: F:Token structure and kind definitions shared by lexer/parser/tests | R:code:flowc/src/lexer.rs | A:- | S:-
 typeck.rs[DB9L]: F:The semantic gate: TypeChecker with SD-10 pattern-binding propagation and SD-13/14/15 checks | R:code:flowc/src/hir.rs | A:- | S:run/check/rust all hard-gate on its errors (W54-h); new static checks must audit the 21k selfhost + awen corpora for hit-rates first
 valueal.rs[DB7L]: F:Value-flow VIR builder for IDE analysis (value provenance nodes) | R:code:flowc/src/ast.rs | A:- | S:-

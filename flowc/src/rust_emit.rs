@@ -159,6 +159,22 @@ impl From<bool> for __Val { fn from(v: bool) -> Self { __Val::B(v) } }
 impl From<String> for __Val { fn from(v: String) -> Self { __Val::S(v) } }
 impl From<&str> for __Val { fn from(v: &str) -> Self { __Val::S(v.to_string()) } }
 impl From<__Map<__Val>> for __Val { fn from(v: __Map<__Val>) -> Self { __Val::M(v) } }
+// SD-18: 同构标量值 Map → 动态值(json_encode 链上的 Into 汇流; compiler_service 形态)
+macro_rules! impl_val_from_scalar_map {
+    ($t:ty, $ctor:expr) => {
+        impl From<__Map<$t>> for __Val {
+            fn from(v: __Map<$t>) -> Self {
+                let mut m2 = __Map::new();
+                for i in 0..v.keys.len() { m2.insert(v.keys[i].clone(), $ctor(v.vals[i].clone())); }
+                __Val::M(m2)
+            }
+        }
+    };
+}
+impl_val_from_scalar_map!(String, __Val::S);
+impl_val_from_scalar_map!(i64, __Val::I);
+impl_val_from_scalar_map!(f64, __Val::F);
+impl_val_from_scalar_map!(bool, __Val::B);
 impl<T: Into<__Val>> From<Vec<T>> for __Val { fn from(v: Vec<T>) -> Self { __Val::V(v.into_iter().map(|x| x.into()).collect()) } }
 impl __Disp for __Val {
     fn __disp(&self) -> String {
@@ -208,6 +224,25 @@ fn __json_encode_val_ref(v: &__Val) -> String {
     }
 }
 fn __json_encode_val(v: &__Val) -> String { __json_encode_val_ref(v) }
+// SD-18: 动态值遍历(镜像宿主 Value 动态 Map/Vec 语义 — compiler_service 注解谎言修复)
+fn __val_get(v: &__Val, k: &str) -> __Val {
+    match v { __Val::M(m) => m.get(k).cloned().unwrap_or(__Val::N), _ => __Val::N }
+}
+fn __val_or_v<T: Into<__Val>>(v: __Val, d: T) -> __Val {
+    match v { __Val::N => d.into(), o => o }
+}
+fn __val_len(v: &__Val) -> i64 {
+    match v { __Val::V(items) => items.len() as i64, __Val::M(m) => m.keys.len() as i64, __Val::S(s) => s.chars().count() as i64, _ => 0 }
+}
+fn __val_idx(v: &__Val, i: i64) -> __Val {
+    match v {
+        __Val::V(items) => {
+            if i < 0 || i as usize >= items.len() { eprintln!("运行时错误: 索引越界: idx={} len={}", i, items.len()); std::process::exit(101); }
+            items[i as usize].clone()
+        }
+        _ => __Val::N,
+    }
+}
 fn __json_decode(s: &str) -> __Val {
     match __json_decode_val(s) {
         Ok(v) => v,
@@ -1396,6 +1431,8 @@ impl Emitter {
                 _ => {}
             }
         }
+        // SD-18: 用户类型 __Disp 全谱(可满足性门控) — print/f-string 用户值此前 E0599(mini24/26 首曝)
+        out.push_str(&self.emit_disp_impls());
         // @global: 类型推断(签名已齐) -> 注册表 -> 访问器发射(W54-c)
         let defs = self.global_defs.clone();
         let mut g_acc = String::new();
@@ -1554,6 +1591,144 @@ impl Emitter {
         s
     }
 
+    /// __Disp 可满足性: 标量/String/容器(递归)/已注册用户类型(载荷全可) = 可;
+    /// 函数型/未注册 Named(如注解谎言的自定义动态值枚举) = 不可(跳过 impl, 与现状一致零回归)
+    fn disp_ok(&self, t: &RTy, visiting: &mut Vec<String>) -> bool {
+        match t {
+            RTy::I64 | RTy::F64 | RTy::Bool | RTy::Str | RTy::Unit => true,
+            RTy::Vec(x) | RTy::Opt(x) | RTy::BoxedT(x) => self.disp_ok(x, visiting),
+            RTy::Map(v) => self.disp_ok(v, visiting),
+            RTy::Res(a, b) => self.disp_ok(a, visiting) && self.disp_ok(b, visiting),
+            RTy::Named(n) => {
+                if n.starts_with("Box<dyn") || n.contains("fn(") {
+                    return false;
+                }
+                if self.structs.contains_key(n) || self.enums.contains_key(n) {
+                    if visiting.contains(n) {
+                        return true; // 递归直边: 值为树, 循环按可满足处理
+                    }
+                    visiting.push(n.clone());
+                    let mut ok = true;
+                    if let Some(fields) = self.structs.get(n) {
+                        for (_, ft) in fields {
+                            if !self.disp_ok(ft, visiting) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else if let Some(vs) = self.enums.get(n) {
+                        'v: for (vn, _pc) in vs {
+                            if let Some(pts) = self.variant_types.get(vn) {
+                                for pt in pts {
+                                    if !self.disp_ok(pt, visiting) {
+                                        ok = false;
+                                        break 'v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    visiting.pop();
+                    ok
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// 用户类型 __Disp impl 生成(镜像宿主 Value::display 字节形态):
+    /// 变体 `V(p1, p2)` / 无载荷裸名; 结构体 `N { f1: v1, f2: v2 }`。
+    /// 键序排序(HashMap 无序, 差分要求字节确定)
+    fn emit_disp_impls(&self) -> String {
+        let mut out = String::new();
+        let mut sns: Vec<String> = self.structs.keys().cloned().collect();
+        sns.sort();
+        for sn in sns {
+            let fields = match self.structs.get(&sn) {
+                Some(f) => f,
+                None => continue,
+            };
+            let mut visiting: Vec<String> = Vec::new();
+            if !fields.iter().all(|(_, ft)| self.disp_ok(ft, &mut visiting)) {
+                continue;
+            }
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|(fn_, ft)| format!("\"{}\".to_string() + \": \" + &{}", fn_, self.disp_field_expr("", ft, &format!("self.{}", fn_))))
+                .collect();
+            let vec_expr = if parts.is_empty() { "vec![\"\".to_string()]".to_string() } else { format!("vec![{}]", parts.join(", ")) };
+            out.push_str(&format!(
+                "impl __Disp for {0} {{\n    fn __disp(&self) -> String {{\n        \"{0} {{ \".to_string() + &({1}).join(\", \") + \" }}\"\n    }}\n}}\n\n",
+                sn, vec_expr
+            ));
+        }
+        let mut ens: Vec<String> = self.enums.keys().cloned().collect();
+        ens.sort();
+        for en in ens {
+            let variants = match self.enums.get(&en) {
+                Some(v) => v,
+                None => continue,
+            };
+            let mut visiting: Vec<String> = Vec::new();
+            let mut all_ok = true;
+            for (vn, _pc) in variants {
+                if let Some(pts) = self.variant_types.get(vn) {
+                    for pt in pts {
+                        if !self.disp_ok(pt, &mut visiting) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+            if !all_ok {
+                continue;
+            }
+            let mut arms: Vec<String> = Vec::new();
+            for (vn, pc) in variants {
+                if *pc == 0 {
+                    arms.push(format!("            {}::{} => \"{}\".to_string(),", en, vn, vn));
+                } else if let Some(pts) = self.variant_types.get(vn) {
+                    let binds: Vec<String> = (0..*pc).map(|i| format!("ref __p{}", i)).collect();
+                    let dparts: Vec<String> = pts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, pt)| self.disp_field_expr(&en, pt, &format!("__p{}", i)))
+                        .collect();
+                    arms.push(format!(
+                        "            {}::{}({}) => \"{}\".to_string() + \"(\" + &[{}].join(\", \") + \")\",",
+                        en,
+                        vn,
+                        binds.join(", "),
+                        vn,
+                        dparts.join(", ")
+                    ));
+                }
+            }
+            arms.push("            _ => \"<enum>\".to_string(),".to_string());
+            out.push_str(&format!(
+                "impl __Disp for {} {{\n    fn __disp(&self) -> String {{\n        match self {{\n{}        }}\n    }}\n}}\n\n",
+                en,
+                arms.join("\n")
+            ));
+        }
+        out
+    }
+
+    /// 载荷/字段显示表达式(递归直边 Box 槽解引用; 其余直接 __disp)
+    fn disp_field_expr(&self, from: &str, t: &RTy, acc: &str) -> String {
+        match t {
+            RTy::Named(n) if self.is_boxed_edge(from, n) => format!("(**{}).__disp()", acc),
+            RTy::BoxedT(_) => format!("(**{}).__disp()", acc),
+            _ => format!("{}.__disp()", acc),
+        }
+    }
+
     fn emit_fn(&mut self, f: &FnDef) -> String {
         let name = esc_name(&f.sig.name);
         self.cur_is_main = f.sig.name == "main";
@@ -1562,8 +1737,12 @@ impl Emitter {
         // W54-b: Map 值类型冲突预扫(混装未注解 Map -> __Map<__Val>)
         self.dyn_maps.clear();
         {
+            // SD-18: 嵌套 map 变量预收集(let x = Map.new() 的名字集)
+            // 扫描期变量表为空, infer(Ident)=Unknown — set 值为这类变量时按 Map(Unknown) 记型
+            let mut mapnew_lets: Vec<String> = Vec::new();
+            self.scan_mapnew_lets_block(&f.body, &mut mapnew_lets);
             let mut sets: Vec<(String, RTy)> = Vec::new();
-            self.scan_map_sets_expr(&Expr::Block(Box::new(f.body.clone())), &mut sets);
+            self.scan_map_sets_expr_with(&Expr::Block(Box::new(f.body.clone())), &mapnew_lets, &mut sets);
             let mut per: Vec<(String, Vec<RTy>)> = Vec::new();
             for (n, t) in sets {
                 if matches!(t, RTy::Unknown) { continue; }
@@ -1623,19 +1802,32 @@ impl Emitter {
             None => String::new(),
         };
         if f.sig.name == "main" && !matches!(self.cur_ret, RTy::Unit) {
-            // 宿主 CLI 行为: main 返回值(如 Result)会被打印
-            // join 以独立语句块包裹 — FnBody 尾可能不带分号, 直接追加会撞 expected ;
-            let mut out = format!("fn __aine_main(){} {{\n    {{\n", ret);
-            out.push_str(&self.block(&f.body, 2, BlockMode::FnBody));
-            // 主包装内同样补缺省尾(该分支提前 return, 走不到通用插入点)
+            // 宿主 CLI 行为: main 返回值(如 Result)会被打印。
+            // join 在尾值之前: 语句段 → join → 尾表达式为函数尾(此前 { 全体 } 包裹吞掉尾值
+            // → 尾 match 型 main E0308, pkg_tool 首曝)。return 尾同提升, 保证 join 先于返回。
+            let mut tail_te: Option<Expr> = f.body.tail.as_ref().map(|b| (**b).clone());
+            let mut stmts_cut: Vec<Stmt> = f.body.stmts.clone();
+            if tail_te.is_none() {
+                if let Some(Stmt::Return(Some(rv))) = f.body.stmts.last() {
+                    tail_te = Some((**rv).clone());
+                    stmts_cut.pop();
+                }
+            }
+            let body_only = Block { stmts: stmts_cut, tail: None, span: f.body.span };
+            let mut out = format!("fn __aine_main(){} {{\n", ret);
+            out.push_str(&self.block(&body_only, 1, BlockMode::FnBody));
+            // 无尾且末句非 return: 补缺省尾(该分支提前 return, 走不到通用插入点)
             if f.body.tail.is_none() && !matches!(f.body.stmts.last(), Some(Stmt::Return(_))) {
                 out.push_str("    return ");
                 out.push_str(&default_value(&self.cur_ret));
                 out.push_str(";\n");
             }
-            out.push_str("    }\n");
-            // SD-17: go{} 真线程 — main 退出前 join 全部派生线程
+            // SD-17: go{} 真线程 — main 尾值求值前 join 全部派生线程
             out.push_str("    __go_join_all();\n");
+            if let Some(te) = &tail_te {
+                let tc = self.expr(te);
+                out.push_str(&format!("    {}\n", tc));
+            }
             out.push_str("}\n\n");
             // 宿主 CLI(SD-13 后): 非 Unit 返回值恒打印(落空也返回缺省值)
             out.push_str("fn main() {\n    println!(\"{}\", __aine_main().__disp());\n}\n\n");
@@ -1756,6 +1948,9 @@ impl Emitter {
                     Some(e) => {
                         let it0 = self.infer(e);
                         let it = self.concrete(&it0);
+                        // SD-18: 注解谎言修复 — init 是动态值(json_decode 链)而注解声明容器/用户类型
+                        // → 注解不可满足(__Val 无法产出 AVal 等), 弃注解按动态值寄存(镜像宿主动态现实)
+                        let ann = if matches!(&it0, RTy::Named(n) if n == "__Val") && !matches!(ann, RTy::Unknown) { RTy::Unknown } else { ann };
                         // 变量表登记: 注解优先(空数组字面量的推断会具体化成错误类型)
                         if matches!(ann, RTy::Unknown) {
                             self.set_var(&name, it.clone());
@@ -2017,6 +2212,14 @@ impl Emitter {
                             return match self.infer(base) {
                                 RTy::Map(v) => RTy::Opt(Box::new((*v).clone())),
                                 RTy::Vec(e) => RTy::Opt(Box::new((*e).clone())),
+                                RTy::Named(n) if n == "__Val" => RTy::Named("__Val".into()),
+                                _ => RTy::Unknown,
+                            };
+                        }
+                        "unwrap_or" => {
+                            return match self.infer(base) {
+                                RTy::Opt(x) => *x,
+                                RTy::Named(n) if n == "__Val" => RTy::Named("__Val".into()),
                                 _ => RTy::Unknown,
                             };
                         }
@@ -2143,6 +2346,7 @@ impl Emitter {
                     RTy::Vec(t) => *t,
                     RTy::Map(v) => *v,
                     RTy::Str => RTy::Str,
+                    RTy::Named(n) if n == "__Val" => RTy::Named("__Val".into()),
                     _ => RTy::Unknown,
                 }
             }
@@ -3068,6 +3272,7 @@ impl Emitter {
         match &bt {
             RTy::Map(_) => format!("__mget(&{}, &{})", bs, is),
             RTy::Str => format!("__char_at(&{}, {})", bs, is),
+            RTy::Named(n) if n == "__Val" => format!("__val_idx(&{}, {})", bs, is),
             _ => format!("{}[({}) as usize]", bs, is),
         }
     }
@@ -3252,6 +3457,11 @@ impl Emitter {
 
     // W54-b: Map.set 值类型冲突扫描 — 同一未注解 Map 混装 >=2 种具体类型 -> __Map<__Val>
     fn scan_map_sets_expr(&mut self, e: &Expr, out: &mut Vec<(String, RTy)>) {
+        let empty: Vec<String> = Vec::new();
+        self.scan_map_sets_expr_with(e, &empty, out);
+    }
+
+    fn scan_map_sets_expr_with(&mut self, e: &Expr, mapnew_lets: &Vec<String>, out: &mut Vec<(String, RTy)>) {
         match e {
             Expr::Call { callee, args, .. } => {
                 if let Expr::Field { base, field, .. } = &**callee {
@@ -3259,54 +3469,125 @@ impl Emitter {
                         // 无条件收集(扫描时 Let 尚未入变量表, 不能靠 infer 判 Map);
                         // 混装检测按名字聚合, 非容器名的 set 站点不存在于语料
                         if let Expr::Ident { name, .. } = &**base {
-                            out.push((name.clone(), self.infer(&args[1].expr)));
+                            let vt = self.infer(&args[1].expr);
+                            // SD-18: set 值是 Map.new() 变量(扫描期 Unknown)→ 按 Map(Unknown) 记型,
+                            // 使嵌套 map 成员与标量成员可判混装(compiler_service d/argm 形态)
+                            let vt2 = if matches!(vt, RTy::Unknown) {
+                                if let Expr::Ident { name: vn, .. } = &args[1].expr {
+                                    if mapnew_lets.contains(vn) { RTy::Map(Box::new(RTy::Unknown)) } else { vt }
+                                } else {
+                                    vt
+                                }
+                            } else {
+                                vt
+                            };
+                            out.push((name.clone(), vt2));
                         }
                     }
-                    self.scan_map_sets_expr(base, out);
+                    self.scan_map_sets_expr_with(base, mapnew_lets, out);
                 }
-                for a in args { self.scan_map_sets_expr(&a.expr, out); }
+                for a in args { self.scan_map_sets_expr_with(&a.expr, mapnew_lets, out); }
             }
-            Expr::Array(items) => for x in items { self.scan_map_sets_expr(x, out); },
-            Expr::Unary { expr, .. } => self.scan_map_sets_expr(expr, out),
-            Expr::Binary { lhs, rhs, .. } => { self.scan_map_sets_expr(lhs, out); self.scan_map_sets_expr(rhs, out); }
-            Expr::Assign { target, value, .. } => { self.scan_map_sets_expr(target, out); self.scan_map_sets_expr(value, out); }
-            Expr::Index { base, index } => { self.scan_map_sets_expr(base, out); self.scan_map_sets_expr(index, out); }
-            Expr::Field { base, .. } => self.scan_map_sets_expr(base, out),
-            Expr::Try(x) => self.scan_map_sets_expr(x, out),
-            Expr::Paren(x) => self.scan_map_sets_expr(x, out),
-            Expr::Block(b) => self.scan_map_sets_block(b, out),
+            Expr::Array(items) => for x in items { self.scan_map_sets_expr_with(x, mapnew_lets, out); },
+            Expr::Unary { expr, .. } => self.scan_map_sets_expr_with(expr, mapnew_lets, out),
+            Expr::Binary { lhs, rhs, .. } => { self.scan_map_sets_expr_with(lhs, mapnew_lets, out); self.scan_map_sets_expr_with(rhs, mapnew_lets, out); }
+            Expr::Assign { target, value, .. } => { self.scan_map_sets_expr_with(target, mapnew_lets, out); self.scan_map_sets_expr_with(value, mapnew_lets, out); }
+            Expr::Index { base, index } => { self.scan_map_sets_expr_with(base, mapnew_lets, out); self.scan_map_sets_expr_with(index, mapnew_lets, out); }
+            Expr::Field { base, .. } => self.scan_map_sets_expr_with(base, mapnew_lets, out),
+            Expr::Try(x) => self.scan_map_sets_expr_with(x, mapnew_lets, out),
+            Expr::Paren(x) => self.scan_map_sets_expr_with(x, mapnew_lets, out),
+            Expr::Block(b) => self.scan_map_sets_block_with(b, mapnew_lets, out),
             Expr::If(i) => {
-                self.scan_map_sets_expr(&i.cond, out);
-                self.scan_map_sets_block(&i.then_branch, out);
-                if let Some(el) = &i.else_branch { self.scan_map_sets_expr(el, out); }
+                self.scan_map_sets_expr_with(&i.cond, mapnew_lets, out);
+                self.scan_map_sets_block_with(&i.then_branch, mapnew_lets, out);
+                if let Some(el) = &i.else_branch { self.scan_map_sets_expr_with(el, mapnew_lets, out); }
             }
             Expr::Match { scrutinee, arms, .. } => {
-                self.scan_map_sets_expr(scrutinee, out);
-                for arm in arms { self.scan_map_sets_expr(&arm.value, out); }
+                self.scan_map_sets_expr_with(scrutinee, mapnew_lets, out);
+                for arm in arms { self.scan_map_sets_expr_with(&arm.value, mapnew_lets, out); }
             }
             _ => {}
         }
     }
 
     fn scan_map_sets_block(&mut self, b: &Block, out: &mut Vec<(String, RTy)>) {
-        for st in &b.stmts { self.scan_map_sets_stmt(st, out); }
-        if let Some(t) = &b.tail { self.scan_map_sets_expr(t, out); }
+        let empty: Vec<String> = Vec::new();
+        self.scan_map_sets_block_with(b, &empty, out);
+    }
+
+    fn scan_map_sets_block_with(&mut self, b: &Block, mapnew_lets: &Vec<String>, out: &mut Vec<(String, RTy)>) {
+        for st in &b.stmts { self.scan_map_sets_stmt_with(st, mapnew_lets, out); }
+        if let Some(t) = &b.tail { self.scan_map_sets_expr_with(t, mapnew_lets, out); }
+    }
+
+    // SD-18: 收集 `let x = Map.new()` 形态的名字(嵌套 map 成员混装判定用)
+    fn scan_mapnew_lets_block(&self, b: &Block, out: &mut Vec<String>) {
+        for st in &b.stmts { self.scan_mapnew_lets_stmt(st, out); }
+        if let Some(t) = &b.tail { self.scan_mapnew_lets_expr(t, out); }
+    }
+
+    fn scan_mapnew_lets_stmt(&self, st: &Stmt, out: &mut Vec<String>) {
+        match st {
+            Stmt::Let(l) => {
+                if let Some(e) = &l.init {
+                    if let Pattern::Ident { name, .. } = &l.pat {
+                        if let Expr::Call { callee, args, .. } = &**e {
+                            if args.is_empty() {
+                                if let Expr::Field { base, field, .. } = &**callee {
+                                    if field == "new" && matches!(&**base, Expr::Ident { name: bn, .. } if bn == "Map") {
+                                        out.push(name.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Expr(e) => self.scan_mapnew_lets_expr(e, out),
+            Stmt::If(i) => {
+                self.scan_mapnew_lets_block(&i.then_branch, out);
+                if let Some(el) = &i.else_branch { self.scan_mapnew_lets_expr(el, out); }
+            }
+            Stmt::While { cond, body, .. } => { self.scan_mapnew_lets_expr(cond, out); self.scan_mapnew_lets_block(body, out); }
+            Stmt::For { iter, body, .. } => { self.scan_mapnew_lets_expr(iter, out); self.scan_mapnew_lets_block(body, out); }
+            Stmt::Block(bb) => self.scan_mapnew_lets_block(bb, out),
+            _ => {}
+        }
+    }
+
+    fn scan_mapnew_lets_expr(&self, e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Block(b) => self.scan_mapnew_lets_block(b, out),
+            Expr::If(i) => {
+                self.scan_mapnew_lets_block(&i.then_branch, out);
+                if let Some(el) = &i.else_branch { self.scan_mapnew_lets_expr(el, out); }
+            }
+            Expr::Match { arms, .. } => {
+                for arm in arms { self.scan_mapnew_lets_expr(&arm.value, out); }
+            }
+            _ => {}
+        }
     }
 
     fn scan_map_sets_stmt(&mut self, st: &Stmt, out: &mut Vec<(String, RTy)>) {
+        let empty: Vec<String> = Vec::new();
+        self.scan_map_sets_stmt_with(st, &empty, out);
+    }
+
+    fn scan_map_sets_stmt_with(&mut self, st: &Stmt, mapnew_lets: &Vec<String>, out: &mut Vec<(String, RTy)>) {
         match st {
-            Stmt::Let(l) => if let Some(e) = &l.init { self.scan_map_sets_expr(e, out); },
-            Stmt::Expr(e) => self.scan_map_sets_expr(e, out),
-            Stmt::Return(Some(e)) => self.scan_map_sets_expr(e, out),
+            Stmt::Let(l) => if let Some(e) = &l.init { self.scan_map_sets_expr_with(e, mapnew_lets, out); },
+            Stmt::Expr(e) => self.scan_map_sets_expr_with(e, mapnew_lets, out),
+            Stmt::Return(Some(e)) => self.scan_map_sets_expr_with(e, mapnew_lets, out),
             Stmt::If(i) => {
-                self.scan_map_sets_expr(&i.cond, out);
-                self.scan_map_sets_block(&i.then_branch, out);
-                if let Some(el) = &i.else_branch { self.scan_map_sets_expr(el, out); }
+                self.scan_map_sets_expr_with(&i.cond, mapnew_lets, out);
+                self.scan_map_sets_block_with(&i.then_branch, mapnew_lets, out);
+                if let Some(el) = &i.else_branch { self.scan_map_sets_expr_with(el, mapnew_lets, out); }
             }
-            Stmt::While { cond, body, .. } => { self.scan_map_sets_expr(cond, out); self.scan_map_sets_block(body, out); }
-            Stmt::For { iter, body, .. } => { self.scan_map_sets_expr(iter, out); self.scan_map_sets_block(body, out); }
-            Stmt::TryCatch(t) => { self.scan_map_sets_block(&t.try_block, out); self.scan_map_sets_block(&t.catch_block, out); }
-            Stmt::Block(b) => self.scan_map_sets_block(b, out),
+            Stmt::While { cond, body, .. } => { self.scan_map_sets_expr_with(cond, mapnew_lets, out); self.scan_map_sets_block_with(body, mapnew_lets, out); }
+            Stmt::For { iter, body, .. } => { self.scan_map_sets_expr_with(iter, mapnew_lets, out); self.scan_map_sets_block_with(body, mapnew_lets, out); }
+            Stmt::TryCatch(t) => { self.scan_map_sets_block_with(&t.try_block, mapnew_lets, out); self.scan_map_sets_block_with(&t.catch_block, mapnew_lets, out); }
+            Stmt::Block(b) => self.scan_map_sets_block_with(b, mapnew_lets, out),
             _ => {}
         }
     }
@@ -3504,6 +3785,19 @@ impl Emitter {
         let bs = self.expr_no_clone(base);
         let a0 = args.first().map(|a| self.expr(&a.expr));
         match (&bt, mname) {
+            // SD-18: 动态值遍历(宿主 Value 动态 Map/Vec 语义镜像; json_decode 结果链)
+            (RTy::Named(n), "get") if n == "__Val" => format!("__val_get(&{}, &{})", bs, a0.unwrap_or_default()),
+            (RTy::Named(n), "unwrap_or") if n == "__Val" => {
+                let d = a0.unwrap_or_default();
+                // 缺省实参汇入动态值(Empty Map.new() 的 V 无约束点 → turbofish 钉死)
+                let d2 = if d.contains("__Map::new()") {
+                    d.replace("__Map::new()", "__Val::from(__Map::<__Val>::new())")
+                } else {
+                    format!("__Val::from({})", d)
+                };
+                format!("__val_or_v({}, {})", bs, d2)
+            }
+            (RTy::Named(n), "len") if n == "__Val" => format!("__val_len(&{})", bs),
             (_, "len") => match &bt {
                 RTy::Str => format!("__len_s(&{})", bs),
                 RTy::Vec(_) => format!("(({}).len() as i64)", bs),

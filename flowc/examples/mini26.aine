@@ -20,6 +20,7 @@ enum TokKind {
 struct Token {
     kind: TokKind
     text: String
+    line: i32
 }
 
 enum Expr {
@@ -48,7 +49,8 @@ enum Stmt {
     SIf(Expr, Vec<Stmt>, Vec<Stmt>)
     SWhile(Expr, Vec<Stmt>)
     SFor(String, Expr, Vec<Stmt>)
-    SReturn(Option<Expr>)
+    // W53 扁平化后载荷恒为 Expr(裸 return = EStr 哨兵), Option 是死重量(SD-10)
+    SReturn(Expr)
     SExpr(Expr)
     SBlock(Vec<Stmt>)
     SAssign(String, String, Expr)
@@ -131,7 +133,7 @@ module alcollect;
 module alee;
 fn main() -> Result<(), String> {
     let src26 = "fn pick(p: String) -> String {\n    let val = if p.len() > 4 { p[4..p.len()] } else { return \"\" }\n    return \"[\" + val + \"]\"\n}"
-    let blk: Vec<Stmt> = [SReturn(Some(EStr("zzz")))]
+    let blk: Vec<Stmt> = [SReturn(EStr("zzz"))]
     let bte = block_tail_expr(blk)
     print("BTE " + f"{bte}")
     let p26 = parse_program(tokenize(src26))?

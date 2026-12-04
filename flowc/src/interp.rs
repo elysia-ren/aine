@@ -810,7 +810,14 @@ impl Interp {
     }
 
     fn exec_block_inner(&mut self, env: &mut Env, b: &ast::Block, defers: &mut Vec<Expr>) -> Result<(ControlFlow, Value), RtError> {
-        for s in &b.stmts {
+        // SD-18 块尾 if-else 提升为值: 无尾且末句为带 else 的 if → 分支块值即块值。
+        // 与 Rust 发射器"尾随 If 提升(要求双分支)"同规则; AST 不变(仅求值语义), parse_diff 安全。
+        // 此前: 臂块值 = Unit → Unit 真值恒真, 与 C 产物恒 0 分裂(W53/自举 l_is_enum 形态)。
+        // 提升时末句 if 不再走语句循环(否则副作用双执行 — 解析器 i+=1 双推进首曝)。
+        let lift_final_if = b.tail.is_none()
+            && matches!(b.stmts.last(), Some(Stmt::If(ifx)) if ifx.else_branch.is_some());
+        let stmt_end = if lift_final_if { b.stmts.len() - 1 } else { b.stmts.len() };
+        for s in &b.stmts[..stmt_end] {
             let cf = self.exec_stmt(env, s, defers)?;
             match cf {
                 ControlFlow::Ok => {}
@@ -833,6 +840,45 @@ impl Interp {
                     }
                     other => other?,
                 }
+            }
+        } else if lift_final_if {
+            if let Some(Stmt::If(ifx)) = b.stmts.last() {
+                let cond = self.eval(env, &ifx.cond)?;
+                if self.truthy(&cond) {
+                    let (cf2, v2) = self.exec_block(env, &ifx.then_branch, defers)?;
+                    match cf2 {
+                        ControlFlow::Ok => v2,
+                        other => return Ok((other, Value::Unit)),
+                    }
+                } else if let Some(eb) = &ifx.else_branch {
+                    match &**eb {
+                        Expr::Block(eb2) => {
+                            let (cf2, v2) = self.exec_block(env, eb2, defers)?;
+                            match cf2 {
+                                ControlFlow::Ok => v2,
+                                other => return Ok((other, Value::Unit)),
+                            }
+                        }
+                        Expr::If(nested) => {
+                            // else-if 链: 合成单句块走 exec_block → 提升规则递归生效(链值逐层上浮)
+                            let inner = ast::Block {
+                                stmts: vec![Stmt::If(Box::new((**nested).clone()))],
+                                tail: None,
+                                span: ifx.span,
+                            };
+                            let (cf2, v2) = self.exec_block(env, &inner, defers)?;
+                            match cf2 {
+                                ControlFlow::Ok => v2,
+                                other => return Ok((other, Value::Unit)),
+                            }
+                        }
+                        _ => Value::Unit,
+                    }
+                } else {
+                    Value::Unit
+                }
+            } else {
+                Value::Unit
             }
         } else {
             Value::Unit

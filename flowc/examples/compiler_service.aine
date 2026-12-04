@@ -20,6 +20,7 @@ enum TokKind {
 struct Token {
     kind: TokKind
     text: String
+    line: i32
 }
 
 enum Expr {
@@ -48,7 +49,8 @@ enum Stmt {
     SIf(Expr, Vec<Stmt>, Vec<Stmt>)
     SWhile(Expr, Vec<Stmt>)
     SFor(String, Expr, Vec<Stmt>)
-    SReturn(Option<Expr>)
+    // W53 扁平化后载荷恒为 Expr(裸 return = EStr 哨兵), Option 是死重量(SD-10)
+    SReturn(Expr)
     SExpr(Expr)
     SBlock(Vec<Stmt>)
     SAssign(String, String, Expr)
@@ -129,26 +131,6 @@ module alparse;
 module alstr;
 module alcollect;
 module alee;
-enum AVal {
-    AInt(i32)
-    AFloat(f64)
-    AStr(String)
-    ABool(bool)
-    AVec(Vec<AVal>)
-    AMap(Vec<AEntry>)
-    AStruct(String, Vec<AEntry>)
-    AVariant(String, String, Vec<AVal>)
-    AOption(bool, AVal)
-    AResult(bool, AVal)
-    AClosure(String, Vec<Param>, Expr, Vec<String>)
-    AUnit
-}
-
-struct AEntry {
-    key: String
-    value: AVal
-}
-
 // compiler_service.aine — Tooling Protocol 编译器服务 (Aine 实现)
 // 协议: docs/protocol/ (v1); 逐行 JSON over stdio
 // 运行: aine run examples/compiler_service.aine
@@ -205,10 +187,10 @@ fn ok_resp(idv: String, result_json: String) -> String {
 }
 
 fn svc_handle(line: String, ids0: Vec<String>, texts0: Vec<String>, revs0: Vec<i32>) -> Result<DR, String> {
-    let req: Map<String, AVal> = json_decode(line)
+    let req = json_decode(line)
     let idv = f"{req.get(\"id\").unwrap_or("")}"
     let method = f"{req.get(\"method\").unwrap_or("")}"
-    let params: Map<String, AVal> = req.get("params").unwrap_or(Map.new())
+    let params = req.get("params").unwrap_or(Map.new())
     if method == "workspace/open" {
         let path = f"{params.get(\"path\").unwrap_or("")}"
         let files = list_dir(path)
@@ -285,7 +267,7 @@ fn svc_handle(line: String, ids0: Vec<String>, texts0: Vec<String>, revs0: Vec<i
             return Err("unknown document " + did)
         }
         let toks = tokenize(texts0[idx])
-        var arr: Vec<AVal> = []
+        var arr = []
         var i = 0
         while i < toks.len() {
             var tm = Map.new()
@@ -303,7 +285,7 @@ fn svc_handle(line: String, ids0: Vec<String>, texts0: Vec<String>, revs0: Vec<i
             return Err("unknown document " + did)
         }
         let ps = parse_program(tokenize(texts0[idx]))
-        var arr: Vec<AVal> = []
+        var arr = []
         match ps {
             Ok(_) {}
             Err(e) {
@@ -327,7 +309,7 @@ fn svc_handle(line: String, ids0: Vec<String>, texts0: Vec<String>, revs0: Vec<i
             return Err("unknown document " + did)
         }
         let psr = parse_program_safe(tokenize(texts0[idx]))
-        var arr: Vec<AVal> = []
+        var arr = []
         let sym_fns = collect_fn_names(psr.stmts)
         for f in sym_fns {
             var sm = Map.new()
@@ -354,7 +336,7 @@ fn svc_handle(line: String, ids0: Vec<String>, texts0: Vec<String>, revs0: Vec<i
         }
         let name = f"{params.get(\"name\").unwrap_or("")}"
         let ps = parse_program(tokenize(texts0[idx]))
-        var found: Vec<AVal> = []
+        var found = []
         match ps {
             Ok(prog) {
                 let fns = collect_fn_names(prog)
@@ -394,7 +376,7 @@ fn svc_handle(line: String, ids0: Vec<String>, texts0: Vec<String>, revs0: Vec<i
         }
         let name = f"{params.get(\"name\").unwrap_or("")}"
         let toks = tokenize(texts0[idx])
-        var arr: Vec<AVal> = []
+        var arr = []
         var i = 0
         while i < toks.len() {
             if toks[i].kind == TIdent && toks[i].text == name {
@@ -457,14 +439,6 @@ fn jq(s: String) -> String {
     return out + "\""
 }
 
-
-fn ai_as_str(v: AVal) -> String {
-    match v {
-        AStr(s) { return s }
-        AInt(n) { return f"{n}" }
-        _ { return "" }
-    }
-}
 
 // 文本编辑应用: 行/列 0 起始(字符坐标) → 新文本
 fn apply_edit(text: String, sl: i32, sc: i32, el: i32, ec: i32, ins: String) -> String {
