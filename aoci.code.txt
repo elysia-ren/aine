@@ -64,6 +64,7 @@ GRAMMAR.ebnf[SM6S]: F:Machine-checkable EBNF grammar asset (P0-3 deliverable A4)
 Aine_Std_Lib_Reference.md[SL6L]: F:flowc-local copy of the standard library reference | R:code:Aine_Std_Lib_Reference.md | A:- | S:Byte-identical duplicate of the root-level file (same content hash)
 Cargo.toml[XV4T]: F:Crate manifest for the aine binary and library (lexer/parser/resolve/typeck/interp/IDE) | R:- | A:- | S:-
 IMPLEMENTATION_LOG.md[SO6L]: F:Session-by-session implementation log recording every campaign, commit, and regression gate | R:code:docs/audit/02-问题与风险清单.md | A:- | S:SD-18 section records the trailing-if double-exec, join-swallows-tail, guard typo, and shadowed-redecl C-emitter pitfalls; differential 74/0 with six revived corpora
+README.md[SM2T]: F:Compiler workspace usage guide: entry binary, command table, verification gates, and directory map | R:code:flowc/IMPLEMENTATION_LOG.md | A:- | S:Version anchors live in IMPLEMENTATION_LOG
 fnret_test.aine[TQ2T]: F:Fn return semantics probe (root fixture) | R:- | A:- | S:-
 mk_probe2.aine[TQ2T]: F:W47 minimal repro generator (push temp lifetime in statement expressions) | R:- | A:- | S:-
 models.example.toml[XV3T]: F:Template for models.toml (LLM vendor API keys; real file gitignored) | R:- | A:- | S:Never commit real models.toml
@@ -101,7 +102,7 @@ conf_modules.aine[TQ4T]: F:Module resolution conformance corpus using confmod_he
 conf_types.aine[TQ5S]: F:Type system conformance corpus (annotations, numeric storage adaptation) | R:code:flowc/conformance/parse_diff.sh | A:- | S:-
 conf_values.aine[TQ5S]: F:Value semantics conformance corpus (assignment copy, container aliasing) | R:code:flowc/conformance/parse_diff.sh | A:- | S:-
 confmod_helper.aine[TQ3T]: F:Shared helper module consumed by conf_modules.aine for module-resolution testing | R:code:flowc/conformance/conf_modules.aine | A:- | S:-
-rust_diff.py[XQ5T]: F:Rust-backend differential driver: emits each corpus via aine rust, compiles with rustc, byte-diffs against the host interpreter | R:code:flowc/src/rust_emit.rs | A:- | S:Injects AINE_UI_HEADLESS=1 into every run (SD-16 headless mode for UI corpora); differential 68/125; hard-gates on host typeck and a 16MB stack
+rust_diff.py[XQ5T]: F:Rust-backend differential driver: emits each corpus via aine rust, compiles with rustc, byte-diffs against the host interpreter | R:code:flowc/src/rust_emit.rs | A:- | S:Injects AINE_UI_HEADLESS=1; enumerates top-level examples only so _archive stays out; differential 74/0; netgo in SKIP (network)
 
 ===/<repository>/flowc/docs/===
 AINE_IDE_ARCH.md[SI7L]: F:Frozen IDE architecture v3.6: Tooling Protocol, compiler-as-sole-truth, AI DiffSet-only principle, D2D/Scintilla rendering | R:code:flowc/docs/protocol/README.md | A:- | S:AI never writes the workspace directly; it only proposes DiffSets over the Tooling Protocol
@@ -115,8 +116,7 @@ methods.md[SI6T]: F:Tooling Protocol method table v1: workspace.*, compiler.*, a
 objects.md[SI6T]: F:Tooling Protocol semantic objects v1: Pos/Range/Diagnostic/Document and friends, add-field-only evolution | R:code:flowc/docs/protocol/README.md | A:- | S:-
 
 ===/<repository>/flowc/examples/===
-_vb.aine[TQ3T]: F:Value-semantics probe program (assignment copy and container aliasing observation) | R:- | A:- | S:-
-_wv5.aine[TQ2T]: F:W54 main-return differential probe variant 5 | R:code:flowc/conformance/rust_diff.py | A:- | S:-
+README.md[SM2T]: F:Corpus map: live top-level files, selfhost chain modules, differential sets, UI apps, and the _archive policy | R:code:flowc/README.md | A:- | S:Selfhost modules cannot be renamed or moved
 _wv6.aine[TQ2T]: F:W54 main-return differential probe variant 6 | R:code:flowc/conformance/rust_diff.py | A:- | S:-
 _wv7.aine[TQ2T]: F:W54 probe: main returning Ok(()) after an if-assignment (Result wrap path) | R:code:flowc/conformance/rust_diff.py | A:- | S:-
 _wv8.aine[TQ2T]: F:W54 probe: main returning Ok(()) immediately | R:code:flowc/conformance/rust_diff.py | A:- | S:-
@@ -141,9 +141,6 @@ astdump.aine[TM6L]: F:Bootstrap AST dumper emitting canonical S-expressions for 
 bad.aine[TQ1T]: F:Intentionally broken fixture (unclosed string, invalid hex, illegal char, unclosed comment) feeding lexer diagnostics | R:- | A:- | S:Do not fix; it exists to exercise error paths
 benchpush.aine[TP2T]: F:Push performance benchmark probe | R:- | A:- | S:-
 bigstr.aine[TP5T]: F:Large-object benchmark: layered 10MB string build plus 1M-element vector sum | R:code:flowc/docs/STD_API_SPEC.md | A:- | S:0.84s on the Rust backend after W54-f peepholes (was 10m56s); cli_args[0]==100 scales to 100MB
-bisect_parse.aine[TQ4S]: F:Line-bisection plus token-sequence dump tool for bootstrap parse debugging (W48) | R:code:flowc/examples/alparse.aine | A:- | S:-
-c1test.aine[TQ2T]: F:C-path probe fixture 1 | R:- | A:- | S:-
-c2test.aine[TQ2T]: F:C-path probe fixture 2 | R:- | A:- | S:-
 captest.aine[TQ2T]: F:Capture semantics probe (W44) | R:- | A:- | S:-
 clonetest.aine[TQ3T]: F:Clone semantics probe | R:- | A:- | S:-
 closuretest.aine[TQ3T]: F:Closure call probe (W44 v1: fn-as-value and designator alias) | R:- | A:- | S:-
@@ -151,29 +148,20 @@ coltest2.aine[TQ2T]: F:Collection mutation probe (push/insert/remove on Vec) | R
 compiler_service.aine[EI6L]: F:Tooling Protocol service loop implementation per the frozen IDE architecture | R:code:flowc/docs/protocol/methods.md | A:- | S:Dead AVal trio removed and annotation lies dropped (SD-15 unannotated = dynamic); json_decode flows ride the D16 dynamic-value traversal; state kept in parallel arrays by design
 cons.aine[TQ4T]: F:Cross-domain consistency corpus: bool/u8..f64/Vec.set-insert-remove/Map.get in 31 lines | R:- | A:- | S:Dual-path byte-diff fixture (CRLF-normalized)
 counter.aine[EU4T]: F:Graphical counter exe demo using @global and ui{} with the self-drawn runtime | R:- | A:- | S:-
-diag_demo.aine[TO4T]: F:Diagnostic-quality acceptance demo: five error classes each with position, plain-language cause, and suggestion | R:- | A:- | S:-
 en_demo.aine[TL3T]: F:Language Veil demo rendering the English surface | R:code:flowc/examples/alrender.aine | A:- | S:-
 entrypat.aine[TM3T]: F:Struct positional-destructure pattern probe (AEntry(k, v)) | R:- | A:- | S:-
 esctest.aine[TQ2T]: F:Escape-sequence edge probe 1 | R:- | A:- | S:-
-esctest2.aine[TQ2T]: F:Escape-sequence edge probe 2 | R:- | A:- | S:-
 esctest3.aine[TQ2T]: F:Stray-continue probe (host: break/continue outside a loop ends the function) | R:- | A:- | S:-
 esctest4.aine[TQ2T]: F:Escape-sequence edge probe 4 | R:- | A:- | S:-
-esctest5.aine[TQ2T]: F:Escape-sequence edge probe 5 | R:- | A:- | S:-
 esctest6.aine[TQ2T]: F:Escape-sequence edge probe 6 | R:- | A:- | S:-
-esctest7.aine[TQ2T]: F:Escape-sequence edge probe 7 | R:- | A:- | S:-
 fib.aine[TB3T]: F:Recursive fib with f-string print; gate corpus for every backend | R:- | A:- | S:-
 fieldtest.aine[TM2T]: F:Struct field access probe | R:- | A:- | S:-
 fmt_tool.aine[XQ5M]: F:Aine source formatter tool with an idempotency self-check | R:- | A:- | S:Revived SD-18: inline types block synced (Token.line, SReturn(Expr)); differential corpus member with byte-identical host and D16 output
 hello.aine[TB2T]: F:Hello-world gate corpus exercising if/else, for, f-string, and fn call | R:- | A:- | S:-
-hostparsetest.aine[TQ3T]: F:Host parse behavior probe | R:- | A:- | S:-
 hotest.aine[TQ2T]: F:Fn-as-value probe: apply(f, a, b) calling a fn-typed parameter | R:- | A:- | S:-
 ide.aine[EI7L]: F:The Aine-written IDE prototype (self-hosting IDE milestone), C-path only via the rt_* runtime | R:code:flowc/docs/AINE_IDE_ARCH.md | A:- | S:Host-gated by design (rt_window lives in the C runtime); inline types block synced to canonical shapes so the transpiler accepts it again
 idxtest.aine[TQ2T]: F:Index assignment and compound-assign probe (v[0]=99, v[1]+=1) | R:- | A:- | S:-
 iotest.aine[TQ4T]: F:Std IO round-trip probe (write/append/exists/read) | R:- | A:- | S:-
-isdbg.aine[TQ2T]: F:Interpreter debug probe 1 | R:- | A:- | S:-
-isdbg2.aine[TQ2T]: F:Interpreter debug probe 2 | R:- | A:- | S:-
-isdbg3.aine[TQ2T]: F:Interpreter debug probe 3 | R:- | A:- | S:-
-isdbg4.aine[TQ2T]: F:Interpreter debug probe 4 | R:- | A:- | S:-
 itertest.aine[TQ3T]: F:Iterator chain probe (iter/map/sum with closures) | R:- | A:- | S:-
 jsontest.aine[TQ4T]: F:JSON round-trip probe via Map and json_encode/json_decode builtins | R:- | A:- | S:-
 jt2.aine[TQ4T]: F:JSON probe variant 2 | R:- | A:- | S:-
@@ -185,7 +173,6 @@ mapnest.aine[TQ3T]: F:Nested Map probe (Map of Map with Option unwrap chain) | R
 mapsum.aine[TQ3T]: F:Iterator sum probe over f64 records (iter/map/sum) | R:- | A:- | S:-
 mapt.aine[TQ3T]: F:Map persistence probe (set then get, SD-9 Option display) | R:- | A:- | S:-
 matchtest.aine[TQ3T]: F:Match variant probe (Color/Shape enums with payload binding) | R:- | A:- | S:-
-mini1.aine[TQ2T]: F:Minimal repro probe 1 | R:- | A:- | S:-
 mini2.aine[TQ2T]: F:Minimal repro probe 2 (Result main with Err value and match arms) | R:- | A:- | S:-
 mini24.aine[TQ4S]: F:Selfhost AST-copy mini program 24 (parser-stage corpus) | R:- | A:- | S:Revived SD-18 via inline-block sync; exercises user-enum __Disp in the D16 path
 mini25.aine[TQ4S]: F:Selfhost AST-copy mini program 25 (parser-stage corpus) | R:- | A:- | S:Revived SD-18; differential corpus member
@@ -193,22 +180,13 @@ mini26.aine[TQ4S]: F:Selfhost AST-copy mini program 26 (parser-stage corpus) | R
 mini3.aine[TQ2T]: F:Minimal repro probe 3 | R:- | A:- | S:-
 mini30.aine[TQ2T]: F:Minimal repro probe 30 | R:- | A:- | S:-
 mini31.aine[TQ2T]: F:Minimal repro probe 31 | R:- | A:- | S:-
-mini4.aine[TQ2T]: F:Minimal repro probe 4 | R:- | A:- | S:-
-mini6.aine[TQ4S]: F:Minimal repro probe 6 | R:- | A:- | S:-
-mini7.aine[TQ5M]: F:Minimal repro probe 7 | R:- | A:- | S:-
-mini8.aine[TQ2T]: F:Minimal repro probe 8 | R:- | A:- | S:-
 mini_std.aine[TQ3T]: F:Std API probe (read_line/env/json_encode/json_decode) for dual-engine verification | R:- | A:- | S:Same stdin/env both engines; outputs must match
 modtest_main.aine[TQ3T]: F:Module resolution test main entry | R:code:flowc/examples/modtest_util.aine | A:- | S:-
 modtest_util.aine[TQ3T]: F:Module resolution test utility module | R:code:flowc/examples/modtest_main.aine | A:- | S:-
 nested.aine[TQ3T]: F:Homogeneous nested Map probe (Map of Map, annotated) | R:- | A:- | S:-
+netgo.aine[TQ2T]: F:build-rust acceptance corpus: go thread print plus http.get against a local server | R:- | A:- | S:In rust_diff SKIP set (network)
 parser_expr.aine[TB6M]: F:Aine-written Pratt expression parser (selfhost B4-M1): literals/ident/unary/binary/calls | R:code:flowc/examples/alparse.aine | A:- | S:-
 parser_stmt.aine[TB7L]: F:Aine-written statement parser module for the selfhost chain | R:code:flowc/examples/parser_expr.aine | A:- | S:SReturn(Expr) canonical per W53
-parsetest.aine[TQ3T]: F:Parse behavior probe | R:- | A:- | S:-
-parsetest2.aine[TQ4S]: F:Parse fixture 2 with selfhost AST copies | R:- | A:- | S:-
-parsetest3.aine[TQ4S]: F:Parse fixture 3 with selfhost AST copies | R:- | A:- | S:-
-parsetest4.aine[TQ4S]: F:Parse fixture 4 with selfhost AST copies | R:- | A:- | S:-
-parsetest5.aine[TQ4S]: F:Parse fixture 5 with selfhost AST copies | R:- | A:- | S:-
-parsetest6.aine[TQ4S]: F:Parse fixture 6 with selfhost AST copies | R:- | A:- | S:-
 pkg_tool.aine[XQ5M]: F:Package management tool building an example project from aine.toml to C | R:- | A:- | S:toml_get trims CR (CRLF fixtures); builds examples/myapp to 42KB C; three-path agreement on host, C, and D16
 plustest.aine[TQ2T]: F:Plus operator probe | R:- | A:- | S:-
 probe_2p.aine[TQ2T]: F:Two-parser differential probe | R:- | A:- | S:-
@@ -216,15 +194,11 @@ probe_dir.aine[TQ3T]: F:Directory-split probe (string slice to isolate a directo
 probe_findstr.aine[TQ2T]: F:findstr builtin probe | R:- | A:- | S:-
 probe_fmeta.aine[TQ3T]: F:Function metadata probe (fn names/types as data) | R:- | A:- | S:-
 probe_fstr.aine[TQ2T]: F:F-string interpolation probe | R:- | A:- | S:-
-probe_io.aine[TQ4S]: F:IO probe exercising file and stdin builtins | R:- | A:- | S:-
-probe_lex.aine[TQ2T]: F:Lexer probe | R:- | A:- | S:-
 probe_mlsig.aine[TQ3T]: F:Multi-line fn signature probe (bootstrap parser syntax gap check) | R:- | A:- | S:-
-probe_native.aine[TQ3T]: F:Native backend (aine build) probe | R:- | A:- | S:-
 probe_read.aine[TQ2T]: F:read_file builtin probe | R:- | A:- | S:-
 probe_run.aine[TQ2T]: F:Run semantics probe | R:- | A:- | S:-
 probe_slit.aine[TQ3T]: F:String slice probe (p[0..4] forms) | R:- | A:- | S:-
 probe_trailcom.aine[TQ2T]: F:Trailing comma probe | R:- | A:- | S:-
-probe_v15.aine[TQ2T]: F:v0.1.5 feature probe | R:- | A:- | S:-
 probe_verbatim.aine[TQ2T]: F:Verbatim string probe | R:- | A:- | S:-
 px2_probe.aine[TQ4T]: F:Px probe 2: closures, iter/map/sum, nested containers, char-for, escape strings | R:- | A:- | S:-
 px_probe.aine[TQ3T]: F:Px probe: fn values and call-through-variable | R:- | A:- | S:-
@@ -232,21 +206,13 @@ records.aine[TB3T]: F:Struct records probe | R:- | A:- | S:-
 rtest.aine[TQ3T]: F:Result semantics probe (Ok/Err/? propagation) | R:- | A:- | S:-
 stdtest.aine[TQ4T]: F:Std builtin probe (json/io/time family) | R:- | A:- | S:-
 strings.aine[TQ3T]: F:String semantics probe (concat, slices, len) | R:- | A:- | S:-
-testdemo.aine[TQ3T]: F:aine test harness demo (passing suite) | R:- | A:- | S:-
-testfail.aine[TQ3T]: F:aine test harness fixture with intentionally failing cases | R:- | A:- | S:-
 timetest.aine[TQ3T]: F:now/now_ms time builtin probe | R:- | A:- | S:-
 todo.aine[TB3T]: F:Todo list example (structure + render) | R:- | A:- | S:-
-tokdbg.aine[TQ2T]: F:Token debug dump probe | R:- | A:- | S:-
-toktest.aine[TQ3T]: F:Token stream probe | R:- | A:- | S:-
-toktest2.aine[TQ3T]: F:Token stream probe 2 | R:- | A:- | S:-
-tpdrv.aine[TQ4S]: F:Transpiler driver: runs transpiler.aine over target files and writes gen.c | R:code:flowc/examples/transpiler.aine | A:- | S:-
 transpiler.aine[TB8L]: F:The selfhost transpiler module-aggregating the whole bootstrap chain and emitting gen.c (aine build backend) | R:code:flowc/examples/alee.aine | A:- | S:Drives `aine build`; module stream inlined via load_source (W52 lesson: copied blocks may carry module declarations)
 tyloop.aine[TQ2T]: F:Type-in-loop inference probe | R:- | A:- | S:-
-type_errors.aine[TQ2T]: F:Typeck error fixture (mismatch demonstrations) | R:- | A:- | S:-
 uiwidgets.aine[TQ3T]: F:UI widgets probe (get_text/entry/listbox handle injection) | R:- | A:- | S:Requires the Rust-side UI runtime (W54-d, M7)
 w48_min.aine[TQ2T]: F:W48 minimal repro (scientific-notation literal scanning) | R:- | A:- | S:-
 w51_probe.aine[TQ2T]: F:W51 probe (5-param typeck hint chain silence) | R:- | A:- | S:-
-zh_demo.aine[TL3T]: F:Language Veil demo rendering the Chinese surface | R:code:flowc/examples/alrender.aine | A:- | S:-
 zhstringtest.aine[TQ3T]: F:CJK string semantics probe (D15 char model) | R:- | A:- | S:-
 
 ===/<repository>/flowc/examples/myapp/===
@@ -1511,3 +1477,42 @@ scintilla.mak[OV2S]: F:nmake build script for Scintilla.dll with MSVC. | R:code:
 
 ===/<repository>/.zcode/plans/===
 plan-sess_a0752de5-6785-49df-ad43-ffa841edc914.md[XE1T]: F:Session plan artifact for the M7-R1/M7-R2 UI-runtime rounds recorded by the coding agent. | R:code:flowc/IMPLEMENTATION_LOG.md | A:session_plan | S:Tool-internal state; not a project source file.
+
+===/<repository>/flowc/examples/_archive/===
+_vb.aine[TQ3T]: F:Value-semantics probe program (assignment copy and container aliasing observation) | R:- | A:- | S:Archived SD-18; stale probe
+_wv5.aine[TQ2T]: F:W54 main-return differential probe variant 5 | R:code:flowc/conformance/rust_diff.py | A:- | S:Archived SD-18
+bisect_parse.aine[TQ4S]: F:Line-bisection plus token-sequence dump tool for bootstrap parse debugging (W48) | R:code:flowc/examples/alparse.aine | A:- | S:Archived SD-18; W48-era tool, git history preserves usage
+c1test.aine[TQ2T]: F:C-path probe fixture 1 | R:- | A:- | S:Archived SD-18; stale probe
+c2test.aine[TQ2T]: F:C-path probe fixture 2 | R:- | A:- | S:Archived SD-18; stale probe
+diag_demo.aine[TO4T]: F:Diagnostic-quality acceptance demo: five error classes each with position, plain-language cause, and suggestion | R:- | A:- | S:Archived SD-18; demo fixture
+esctest2.aine[TQ2T]: F:Escape-sequence edge probe 2 | R:- | A:- | S:Archived SD-18; stale esctest sibling
+esctest5.aine[TQ2T]: F:Escape-sequence edge probe 5 | R:- | A:- | S:Archived SD-18; stale esctest sibling
+esctest7.aine[TQ2T]: F:Escape-sequence edge probe 7 | R:- | A:- | S:Archived SD-18; stale esctest sibling
+hostparsetest.aine[TQ3T]: F:Host parse behavior probe | R:- | A:- | S:Archived SD-18; W52-era module-reload probe
+isdbg.aine[TQ2T]: F:Interpreter debug probe 1 | R:- | A:- | S:Archived SD-18; stale probe
+isdbg2.aine[TQ2T]: F:Interpreter debug probe 2 | R:- | A:- | S:Archived SD-18; stale probe
+isdbg3.aine[TQ2T]: F:Interpreter debug probe 3 | R:- | A:- | S:Archived SD-18; stale probe
+isdbg4.aine[TQ2T]: F:Interpreter debug probe 4 | R:- | A:- | S:Archived SD-18; stale probe
+mini1.aine[TQ2T]: F:Minimal repro probe 1 | R:- | A:- | S:Archived SD-18; stale probe
+mini4.aine[TQ2T]: F:Minimal repro probe 4 | R:- | A:- | S:Archived SD-18; stale probe
+mini6.aine[TQ4S]: F:Minimal repro probe 6 | R:- | A:- | S:Archived SD-18; stale probe
+mini7.aine[TQ5M]: F:Minimal repro probe 7 | R:- | A:- | S:Archived SD-18; stale probe
+mini8.aine[TQ2T]: F:Minimal repro probe 8 | R:- | A:- | S:Archived SD-18; stale probe
+parsetest.aine[TQ3T]: F:Parse behavior probe | R:- | A:- | S:Archived SD-18; stale probe
+parsetest2.aine[TQ4S]: F:Parse fixture 2 with selfhost AST copies | R:- | A:- | S:Archived SD-18; stale probe referencing host fn names
+parsetest3.aine[TQ4S]: F:Parse fixture 3 with selfhost AST copies | R:- | A:- | S:Archived SD-18; stale probe referencing host fn names
+parsetest4.aine[TQ4S]: F:Parse fixture 4 with selfhost AST copies | R:- | A:- | S:Archived SD-18; stale probe referencing host fn names
+parsetest5.aine[TQ4S]: F:Parse fixture 5 with selfhost AST copies | R:- | A:- | S:Archived SD-18; stale probe referencing host fn names
+parsetest6.aine[TQ4S]: F:Parse fixture 6 with selfhost AST copies | R:- | A:- | S:Archived SD-18; stale probe referencing host fn names
+probe_io.aine[TQ4S]: F:IO probe exercising file and stdin builtins | R:- | A:- | S:Archived SD-18; stale probe
+probe_lex.aine[TQ2T]: F:Lexer probe | R:- | A:- | S:Archived SD-18; stale probe
+probe_native.aine[TQ3T]: F:Native backend (aine build) probe | R:- | A:- | S:Archived SD-18; stale probe
+probe_v15.aine[TQ2T]: F:v0.1.5 feature probe | R:- | A:- | S:Archived SD-18; stale probe
+testdemo.aine[TQ3T]: F:aine test harness demo (passing suite) | R:- | A:- | S:Archived SD-18; demo fixture
+testfail.aine[TQ3T]: F:aine test harness fixture with intentionally failing cases | R:- | A:- | S:Archived SD-18; negative fixture
+tokdbg.aine[TQ2T]: F:Token debug dump probe | R:- | A:- | S:Archived SD-18; stale probe
+toktest.aine[TQ3T]: F:Token stream probe | R:- | A:- | S:Archived SD-18; predates the Token.line field
+toktest2.aine[TQ3T]: F:Token stream probe 2 | R:- | A:- | S:Archived SD-18; stale probe
+tpdrv.aine[TQ4S]: F:Transpiler driver: runs transpiler.aine over target files and writes gen.c | R:code:flowc/examples/transpiler.aine | A:- | S:Archived SD-18; superseded by aine build
+type_errors.aine[TQ2T]: F:Typeck error fixture (mismatch demonstrations) | R:- | A:- | S:Archived SD-18; negative fixture
+zh_demo.aine[TL3T]: F:Language Veil demo rendering the Chinese surface | R:code:flowc/examples/alrender.aine | A:- | S:Archived SD-18; GBK file the UTF-8 lexer rejects
