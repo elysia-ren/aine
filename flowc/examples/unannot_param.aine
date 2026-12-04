@@ -1,0 +1,7 @@
+fn twice(x) -> i64 {
+    return x + x
+}
+
+fn main() {
+    print(twice(21))
+}

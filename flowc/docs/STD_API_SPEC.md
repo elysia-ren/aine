@@ -15,6 +15,13 @@
 | write_file | ✓(Bool) | ✓ | ✓ | — | 已有 |
 | append_file | ✓(Bool) | ✗ | ✓ | — | 宿主有/alinterp 缺 |
 | file_exists | ✓ | ✓ | ✓ | — | 已有 |
+| file_rename(from, to) -> Bool | ✓ | ✗ | ✓ | — | 已有(2026-12-05 入规格,语料 fileops) |
+| dir_create(path) -> Bool(含父级) | ✓ | ✗ | ✓ | — | 已有(同上) |
+| file_delete(path) -> Bool | ✓ | ✗ | ✓ | — | 已有(同上) |
+| file_size(path) -> I64(缺失 -1) | ✓ | ✗ | ✓ | — | 已有(同上) |
+| file_mtime(path) -> I64(UNIX 秒,缺失 -1) | ✓ | ✗ | ✓ | — | 已有(同上) |
+| is_dir(path) -> Bool | ✓ | ✗ | ✓ | — | 已有(同上) |
+| proc_run(prog, args, stdin) -> Map{exit, stdout} | ✓ | ✗ | ✓ | — | 已有(同上;spawn/wait 失败 = exit -127/-126 且错误文本入 stdout) |
 | cli_args | 全局注入 | 全局注入 | ✓ | ✓(al_cli_args) | 已有 |
 | run_ui | 文本渲染桩 | AUnit | ✓ | — | 桩(E4 真渲染) |
 | db/http | Nil 桩/方法面 | 无 | ✓ | — | 桩 |

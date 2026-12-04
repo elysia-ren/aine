@@ -31,6 +31,17 @@ impl std::hash::Hasher for FnvHasher {
     }
 }
 
+/// 注解槽位的可静态检查族(与 D16 coerce_dyn/__ck_* 的检查范围一致)
+enum Fam {
+    I,
+    F,
+    B,
+    S,
+    Map,
+    /// 元素注解(无泛型 = 裸 Vec, 元素动态只查容器形)
+    Vec(Option<Box<ast::Type>>),
+}
+
 /// A runtime value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -491,6 +502,63 @@ impl Interp {
         }
     }
 
+    /// SD-19 注解槽位契约(运行时对应物): 值 v 是否满足注解 ty。返回 None = 相符 / 槽位不可静态
+    /// 检查(Option/Result/用户类型/未知名, D16 coerce_dyn 同样放行); Some(消息) = 族别不符。
+    /// 规则与 D16 __ck_* 逐条对齐: 标量严格同族(整数各宽度归 i64 族, 不做数值改表示);
+    /// Map 只查容器形; Vec 查容器形 + 元素递归(仅元素可静态检查时); 消息文本双路逐字节一致。
+    fn contract_violation(&self, v: &Value, ty: &ast::Type) -> Option<String> {
+        fn family(t: &ast::Type) -> Option<Fam> {
+            match t {
+                ast::Type::Path(pp) => {
+                    let name = pp.segments.join("::");
+                    let g = pp.generics.first();
+                    match (name.as_str(), g) {
+                        ("i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize", None) => Some(Fam::I),
+                        ("f32" | "f64", _) => Some(Fam::F),
+                        ("bool", _) => Some(Fam::B),
+                        ("String" | "char", _) => Some(Fam::S),
+                        ("Map", _) => Some(Fam::Map),
+                        ("Vec", g) => Some(Fam::Vec(g.and_then(|g| g.first()).map(|t| Box::new(t.clone())))),
+                        ("i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize", Some(_)) => Some(Fam::I),
+                        _ => None,
+                    }
+                }
+                ast::Type::Ref { ty, .. } => family(ty),
+                _ => None,
+            }
+        }
+        let msg = |want: &str| Some(format!("注解契约不符: 期望 {}, 实得 {}", want, v.display()));
+        match family(ty)? {
+            Fam::I => if matches!(v, Value::Int(_)) { None } else { msg("i64") },
+            Fam::F => if matches!(v, Value::Float(_)) { None } else { msg("f64") },
+            Fam::B => if matches!(v, Value::Bool(_)) { None } else { msg("bool") },
+            Fam::S => if matches!(v, Value::Str(_)) { None } else { msg("String") },
+            Fam::Map => if matches!(v, Value::Map(_)) { None } else { msg("Map") },
+            Fam::Vec(elem) => {
+                let Value::Vec(items) = v else { return msg("Vec") };
+                // 元素可静态检查(标量/Map/嵌套 Vec)时逐元素深查; 其余只查容器形
+                if let Some(et) = elem {
+                    if family(et.as_ref()).is_some() {
+                        for x in items.iter() {
+                            if let Some(m) = self.contract_violation(x, et.as_ref()) {
+                                return Some(m);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// 在注解槽位上强制契约; 违约 = 运行时错误(D16 __ck_* 同消息, exit 101)
+    fn enforce_contract(&self, v: &Value, ty: &ast::Type) -> Result<(), RtError> {
+        match self.contract_violation(v, ty) {
+            Some(msg) => Err(RtError::msg(msg)),
+            None => Ok(()),
+        }
+    }
+
     fn call_fn(&mut self, f: &ast::FnDef, args: &[Value]) -> Result<Value, RtError> {
         self.call_depth += 1;
         if self.call_depth > 50000 {
@@ -533,6 +601,9 @@ impl Interp {
         let mut env = Env::new();
         for (i, p) in f.sig.params.iter().enumerate() {
             let v = args.get(i).cloned().unwrap_or(Value::Unit);
+            if let Some(t) = &p.ty {
+                self.enforce_contract(&v, t)?;
+            }
             env.define(&p.name, v);
         }
         let mut defers: Vec<Expr> = Vec::new();
@@ -541,9 +612,17 @@ impl Interp {
         let result = match self.exec_block(&mut env, &f.body, &mut defers) {
             Ok((cf, tail_val)) => {
                 match cf {
-                    ControlFlow::Return(v) => Ok(v),
+                    ControlFlow::Return(v) => {
+                        if let Some(t) = &f.sig.ret {
+                            self.enforce_contract(&v, t)?;
+                        }
+                        Ok(v)
+                    }
                     // SD-13 省略即缺省: 非Unit声明型落空 -> 缺省值(无注解 = Unit 现状不变)
                     _ => {
+                        if let (Some(t), false) = (&f.sig.ret, matches!(tail_val, Value::Unit)) {
+                            self.enforce_contract(&tail_val, t)?;
+                        }
                         // 落空(tail_val=Unit)才补缺省; 尾表达式的值原样保留
                         if matches!(tail_val, Value::Unit) && f.sig.ret.is_some() {
                             Ok(self.default_value_of(f.sig.ret.as_ref()))
@@ -556,7 +635,12 @@ impl Interp {
             // ? on an Err inside this function makes the function return Err
             Err(RtError::Propagate(v)) => Ok(Value::Result { ok: false, value: Box::new(v) }),
             // return executed inside a nested expression block
-            Err(RtError::Return(v)) => Ok(v),
+            Err(RtError::Return(v)) => {
+                if let Some(t) = &f.sig.ret {
+                    self.enforce_contract(&v, t)?;
+                }
+                Ok(v)
+            }
             Err(e) => Err(e),
         };
         // defer 自身出错 = abort 语义(D13): 立即以 defer 的错误终止, 剩余 defer 跳过
@@ -891,6 +975,9 @@ impl Interp {
         match s {
             Stmt::Let(ls) => {
                 let v = ls.init.as_ref().map(|e| self.eval(env, e)).transpose()?.unwrap_or(Value::Unit);
+                if let Some(t) = &ls.ty {
+                    self.enforce_contract(&v, t)?;
+                }
                 if let Some(name) = ls.pat.ident_name() {
                     env.define(&name, v);
                 }
@@ -2113,6 +2200,87 @@ impl Interp {
             "file_exists" => {
                 let path = args.first().map(|v| v.display()).unwrap_or_default();
                 Ok(Value::Bool(std::path::Path::new(&path).exists()))
+            }
+            "file_rename" => {
+                let from = args.first().map(|v| v.display()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(std::fs::rename(&from, &to).is_ok()))
+            }
+            "proc_run" => {
+                // proc_run(program, args: Vec<String>, stdin_text) -> Map {exit, stdout}
+                let prog = args.first().map(|v| v.display()).unwrap_or_default();
+                let mut cmd_args: Vec<String> = Vec::new();
+                if let Some(Value::Vec(v)) = args.get(1) {
+                    for a in v.iter() {
+                        cmd_args.push(a.display());
+                    }
+                }
+                let stdin_text = args.get(2).map(|v| v.display()).unwrap_or_default();
+                use std::io::Write;
+                let spawned = std::process::Command::new(&prog)
+                    .args(&cmd_args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                match spawned {
+                    Ok(mut child) => {
+                        if let Some(mut sin) = child.stdin.take() {
+                            let _ = sin.write_all(stdin_text.as_bytes());
+                        }
+                        match child.wait_with_output() {
+                            Ok(out) => {
+                                let mut m: Vec<(String, Value)> = Vec::new();
+                                m.push(("exit".into(), Value::Int(out.status.code().unwrap_or(-1) as i64)));
+                                m.push(("stdout".into(), Value::Str(String::from_utf8_lossy(&out.stdout).into())));
+                                Ok(Value::Map(m))
+                            }
+                            Err(e) => {
+                                let mut m: Vec<(String, Value)> = Vec::new();
+                                m.push(("exit".into(), Value::Int(-126)));
+                                m.push(("stdout".into(), Value::Str(format!("[proc_run wait error: {}]", e).into())));
+                                Ok(Value::Map(m))
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let mut m: Vec<(String, Value)> = Vec::new();
+                        m.push(("exit".into(), Value::Int(-127)));
+                        m.push(("stdout".into(), Value::Str(format!("[proc_run error: {}]", e).into())));
+                        Ok(Value::Map(m))
+                    }
+                }
+            }
+            "dir_create" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(std::fs::create_dir_all(&path).is_ok()))
+            }
+            "file_delete" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(std::fs::remove_file(&path).is_ok()))
+            }
+            "file_size" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Int(match std::fs::metadata(&path) {
+                    Ok(m) => m.len() as i64,
+                    Err(_) => -1,
+                }))
+            }
+            "file_mtime" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Int(
+                    match std::fs::metadata(&path).and_then(|m| m.modified()) {
+                        Ok(t) => t
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(-1),
+                        Err(_) => -1,
+                    },
+                ))
+            }
+            "is_dir" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(std::path::Path::new(&path).is_dir()))
             }
             "read_bytes" => {
                 let path = args.first().map(|v| v.display()).unwrap_or_default();

@@ -13,6 +13,9 @@ SKIP = {
     'bad.aine', 'w51_probe.aine', 'w48_min.aine', 'px_probe.aine', 'px2_probe_none.aine',
     'account_book.aine', 'todo_app.aine', 'counter.aine', 'clock.aine', 'weather.aine', 'netgo.aine',
     'snake.aine', 'paint.aine', 'notepad.aine', 'calc.aine', 'chat.aine', 'ui_demo.aine',
+    # 负运行时语料(宿主 Err 退出 rc=1 属预期, 编译产物 exit 101): todo = Err 传播;
+    # contract_neg = SD-19 注解槽位契约(动态值违约)
+    'todo.aine', 'contract_neg.aine',
 }
 # 输出含时间/随机/网络 → 字节级 diff 必然失败,只查编译
 NONDET = {'bench', 'benchpush', 'bigstr', 'http', 'json', 'clock'}
@@ -46,7 +49,7 @@ for name in names:
     exe = os.path.join(BUILD, base + '_r.exe')
     with open(gen, 'w', encoding='utf-8', newline=NL) as f:
         f.write(out_e.decode('utf-8', 'replace'))
-    rc_c, _, err_c = run(['rustc', '--edition', '2021', '-C', 'link-args=/STACK:16777216', '-o', exe, gen], timeout=60)
+    rc_c, _, err_c = run(['rustc', '--edition', '2021', '-C', 'link-args=/STACK:16777216', '-o', exe, gen], timeout=180)
     if rc_c != 0:
         first = err_c.decode('utf-8', 'replace').split(NL)
         msg = NL.join(first[:2])

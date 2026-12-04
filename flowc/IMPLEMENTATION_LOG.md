@@ -1961,3 +1961,32 @@ account_book.aine(设计定稿 §69 全形态)编译端到端:项级 `ui Name { 
 ## SD-18 自举工具链复活轮(2026-12-04)
 
 7 个冻结在 W48/W54-g 前的自举工具链文件(pkg_tool/fmt_tool/ide/compiler_service/mini24/25/26)双路径全断 → 全部复活。核心语义裁决:值位块尾 if-else = 分支值为块值(宿主 exec_block 提升 + 末句不进语句循环防副作用双执行;alee SIf 臂走 _mv 形态;Rust 发射器既有尾随 If 提升对齐)。alee 三族修复:strcmp 捷径 op 过滤(教训:守卫链末项 `">"` 丢 `=` 笔误,自测 case6 首曝——算符链要有单测)、push 外层 match 补 EField 臂(ps[0].name 右值取址)、c_stmt 死重块删除(历史双插,遮蔽重声明 C 拒编)。D16 五族:main join 前置(吞尾值)、用户类型 __Disp 全谱(可满足性门控)、__val_get/or/len/idx 动态遍历、标量 Map From 全族、嵌套 map 变量混装检测(扫描期 Unknown + Map.new() 变量名)。工具链同步:内联类型块(Token.line + SReturn(Expr))按 transpiler 现行形状补齐;compiler_service 死 AVal 三件套删除 + 谎言注解撤除;pkg_tool toml_get CRLF trim;mini26 构造位改形。回归:差分 74/0(68→74,+6 语料)、HOST_SKIP 57→51、parse_diff 13/13、cargo 186、transpiler 自测 32 案全绿、七文件宿主 rc=0。余项:C 路径 ide/compiler_service/mini24/mini26 的深层发射族(al_opt 传参/Stmt 显示/AVal 操作数/rt 回调签名)登记续作。
+
+## SD-19:动态容器全链 + 注解槽位运行时契约 + 编译型测试入口 + @global 读位死锁 — 完成 ✅(2026-12-05,含同日重整)
+
+一个 27 文件 / 5170 行的外部 Aine 应用首次 `aine build-rust` 报 66 个 rustc 错误,暴露三类缺口(动态容器半成品 / `@test` 无编译入口 / `@global` 读位死锁)。初版由并行会话落地,审查发现其以发射器自身猜测承载语义(克隆试发探测、按名字登记绑定、按缺省类型收窄动态值、对生成代码做文本匹配)且"混装探测替换旧预扫"失实(实为叠加)、未注解形参兜底被删(未注解形参程序 E0121)。同日按主线重整,语义定稿全文见 docs/audit/05-语义定稿补遗.md SD-19。
+
+### 语义(重整后)
+1. **裸 `Map`/`Vec` 注解 = 容器契约 + 动态元素**(SD-14 推论);**动态值不按缺省收窄**——初版"unwrap_or 按缺省定型 + 同族标量改表示"废除。
+2. **注解槽位运行时契约**:动态值进有注解的形参/let/return 时族别必须相符,违约 = `注解契约不符: 期望 T, 实得 <值>`(宿主 Rc=1 可捕获,D16 exit 101,消息逐字节一致)。裁决依据:全语料审计(仓库 100 + 外部 36 文件)违约零命中,探针自检确认三边界可捕获。
+3. **未声明返回型 + 值 return** = 首个值 return 的类型(宿主 CLI 打印 main 返回值的既有行为补进编译路径;此前 `main` 写 `return 0` 编不过)。
+4. **编译型测试入口**:`@test` 且无 main → 测试 runner,输出与 `aine test` 逐字节同格式(退出码 0/1)。
+5. **`@global` 读位 `let` 绑定**(初版已修,保留):尾表达式临时量存活到语句尾 → `g = f(g)` 等形态重入死锁;读位必须经块内 `let` 落地,`set`/`remove` 先取键值再写入。
+6. **动态值运算**:镜像宿主 interp 规则(truthy/算术/比较/一元,按引用取操作数防循环 E0382);此前动态值参与算术直接编不过。
+
+### 重整要点(实现机制)
+- **词法事实桥接**:发射器消费门禁同一次 resolve 的产物(`emit_program_with(program, LexFacts, path)`),出现位→符号→种类按**绑定符号**键控——根治同名形参遮蔽 `@global` 的静默错编(`global_shadow.aine`:宿主 6,双路此前后均错 2)与按名字串扰。
+- **函数预分析替代试发**:发射前一次纯 AST 遍历(绑定定型与发射共用 bind_params/bind_let/bind_for),混装 Map(含整体赋值来源)与首个值 return 类型按符号键控;未声明返回型函数不动点传播。删除克隆试发(每函数 1~3 遍发射)与 `mapnews`/`vecnews`/`map_sets`/`unit_main_ret` 名字登记表。
+- **`coerce_dyn` 按类型事实换装**:实参(生效形参型表,含谎言兜底 `Box<dyn Fn>`,函数作实参自动装箱)/返回/结构体字段/赋值/`json_encode`;空容器字面量按 AST 判定 turbofish 定型;废除 `code.trim() == "__Map::new()"` 文本判断与三次拷贝。
+- **7 内建补规范**:fileops 件随 Hyacine M1 加入的两后端实现进 STD_API_SPEC(此前仓库语料零覆盖,现由 fileops.aine 钉住)。
+
+- **重整过程自抓的两个坑**:① 预分析稳定判定初版漏写 `facts.dyn_maps = next`,混装存在时无限循环(Hyacine main.aine 首曝,dynmap 冒烟同挂);② **f-string 段重解析丢标识符 span** → 符号解析退化为按名回退,按名取到的是 let 时旧寄存型而非预分析 dyn 型(Hyacine hr_rules_from_val 首曝 E0308)。修法 = bind_let 登记时即把"绑定符号 ∈ dyn_maps"反映为 `__Map<__Val>` 寄存(绑定表恒持真型,按名回退也正确);fstr 携带 span 的根治列入余项。
+### 测试与验证(重整后)
+- 差分 **81/0**(74 → 81:+dynmap/globmw/fileops/unannot_param/hof_fn_arg/global_shadow/map_copyout;contract_neg 为负语料进 SKIP);parse_diff **13/13**;cargo **189**(+3 冒烟,断言改对重整后发射形态);transpiler 自测 32 案全绿;rustc 超时 60→180s(transpiler 压线误判 RUSTC_FAIL)
+- 探针五件双路一致:未注解形参 42/42(初版 E0121)、HOF 42/42(初版 E0308)、全局遮蔽 6/6(初版静默错 2)、拷出+异型 set `1|str`(初版编不过)、契约违约双路同消息
+- 外部应用:重整后重编 CLI/ui 两件 exe 产出;初版对拍 10/10 的缺口(动态容器/契约/死锁)语义不变
+
+### 登记(后续)
+- 编译型测试 runner 无进程隔离;大文件预分析单遍耗时未单独计量(发射整体较 HEAD +0~30%,初版 +30~50%);谎言形参兜底与函数作实参装箱仅覆盖直接调用位
+- 已登记分歧:契约违约宿主 rc=1 可捕获 vs D16 exit 101;stderr `[ui] 无效句柄 N`(无头接缝);`ui{}` 真窗口无自动语料进 rust_diff(维持 SKIP)
+- 外部应用侧既有缺陷(两后端一致,非工具链):f-string 不支持嵌套花括号、固定名沙箱跨测试残留

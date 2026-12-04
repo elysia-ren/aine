@@ -308,7 +308,11 @@ fn rust_emit_gated(path: &str) -> Result<String, ()> {
         }
         return Err(());
     }
-    Ok(aine::rust_emit::emit_program(&program))
+    Ok(aine::rust_emit::emit_program_with(
+        &program,
+        aine::rust_emit::LexFacts::from_resolution(resolved.program.symbols, &resolved.resolution),
+        path,
+    ))
 }
 
 /// SD-17: build-rust — 发射 + rustc 一键到 exe

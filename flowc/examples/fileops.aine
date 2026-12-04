@@ -1,0 +1,42 @@
+// fileops —— SD-19 文件/进程内建差分语料(宿主 vs D16 字节一致)
+// 覆盖 dir_create / file_rename / file_delete / file_size / file_mtime / is_dir / proc_run:
+// 这 7 个内建随 Hyacine Rename M1 加入,此前仓库自有语料零覆盖(只被外部项目间接跑到)。
+// 幂等: 固定沙箱 _fileops_tmp,开头清理上次残留;mtime 只判正负,输出不含时间戳数值。
+// proc_run: 按 env("OS") 选 `cmd /c echo` 或 `echo`,只取退出码与 stdout 文本。
+fn main() {
+    let dir = "_fileops_tmp"
+    let a = dir + "/a.txt"
+    let b = dir + "/b.txt"
+    file_delete(a)
+    file_delete(b)
+    print(f"mkdir={dir_create(dir)}")
+    print(f"mkdir_again={dir_create(dir)}")
+    print(f"is_dir={is_dir(dir)}")
+    print(f"write={write_file(a, "hello")}")
+    print(f"size_a={file_size(a)}")
+    print(f"mtime_positive={file_mtime(a) > 0}")
+    print(f"rename_missing={file_rename(dir + "/nope.txt", b)}")
+    print(f"rename={file_rename(a, b)}")
+    print(f"exists_a={file_exists(a)}")
+    print(f"exists_b={file_exists(b)}")
+    print(f"read_b={read_file(b)}")
+    print(f"is_dir_file={is_dir(b)}")
+    print(f"size_missing={file_size(dir + "/nope.txt")}")
+    print(f"mtime_missing={file_mtime(dir + "/nope.txt")}")
+    print(f"delete={file_delete(b)}")
+    print(f"delete_again={file_delete(b)}")
+    var prog = "echo"
+    var pargs: Vec<String> = []
+    if env("OS") == "Windows_NT" {
+        prog = "cmd"
+        pargs.push("/c")
+        pargs.push("echo")
+    }
+    pargs.push("fileops-proc")
+    let r = proc_run(prog, pargs, "")
+    print(f"proc_exit={r.get("exit").unwrap_or(-999)}")
+    print(f"proc_out={r.get("stdout").unwrap_or("?")}")
+    var none: Vec<String> = []
+    let m = proc_run("no_such_prog_xyz", none, "")
+    print(f"proc_missing={m.get("exit").unwrap_or(-999)}")
+}

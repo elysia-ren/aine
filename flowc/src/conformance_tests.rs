@@ -246,4 +246,78 @@ fn main() {
         // join 前必须有一个独立块关闭(防止裸尾表达式撞号)
         assert!(gen.contains("    }\n    __go_join_all();"), "join 未包裹独立块");
     }
+
+    // ---- SD-19(重整后): 动态容器发射冒烟 — 裸 Map 注解 / 混装预分析 / 入槽契约 / 值语义 ----
+
+    #[test]
+    fn rust_emit_sd19_dynamic_containers() {
+        let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "examples", "dynmap.aine"].iter().collect();
+        let src = std::fs::read_to_string(&path).unwrap();
+        let lexed = Lexer::new(&src).lex();
+        let parsed = Parser::new(&lexed.tokens, "dynmap.aine").parse_program();
+        let gen = crate::rust_emit::emit_program(&parsed.program.unwrap());
+        // 裸 Map 注解 = 容器契约 + 动态元素
+        assert!(gen.contains("fn pick(mut m: __Map<__Val>, mut k: String) -> String"), "裸 Map 注解未映射为 __Map<__Val>");
+        // 动态值不按缺省收窄: `get.unwrap_or(缺省)` 结果仍是动态值(Option<__Val> 原生缺省),
+        // 进 String 返回槽时契约检查
+        assert!(gen.contains(".unwrap_or(__Val::from(\"\".to_string()))"), "动态 unwrap_or 缺省未汇入动态值");
+        assert!(gen.contains("__ck_s("), "动态值入 String 槽缺契约检查");
+        assert!(!gen.contains("__dyn_"), "旧收窄助手残留(应已删除)");
+        // 值全为变量的混装 Map.new() → 预分析判定 → __Map<__Val> + 值汇入动态值
+        assert!(gen.contains("let mut m: __Map<__Val> = __Map::new();"), "混装 Map 未判定");
+        assert!(gen.contains("m.insert(\"recursive\".to_string().clone(), (recursive).into());"), "混装值未汇入动态值");
+        // 同构 Map 作为裸 Map 返回 → 边界换装
+        assert!(gen.contains("return __m_dyn(out.clone()"), "返回位缺动态容器换装");
+        // 动态值 → 具体元素容器(Vec<Map>) 槽位: 逐元素契约检查
+        assert!(gen.contains("return __ck_vec(arr.clone(), __ck_m)"), "动态值入 Vec 槽缺契约检查");
+        // 拷出模式: 动态 Map 整体赋给空 Map 绑定 → 按动态元素容器定型, 原样通过(免重拷)
+        assert!(gen.contains("copy = p.clone();"), "拷出赋值形态不符");        // 数组字面量值语义: String 绑定入数组 = 拷贝(源绑定不被 move)
+        assert!(gen.contains("vec![s.clone()]"), "数组字面量元素未按值持有");
+    }
+
+    #[test]
+    fn rust_emit_sd19_unit_main_value_return() {
+        // 未声明返回型的 main 带 return <非 Unit 值>: 宿主 CLI 打印该值 → 按非 Unit main 路径发射
+        let src = "fn main() {\n    let n = 3\n    print(n)\n    return 0\n}";
+        let lexed = Lexer::new(src).lex();
+        let parsed = Parser::new(&lexed.tokens, "m.aine").parse_program();
+        let gen = crate::rust_emit::emit_program(&parsed.program.unwrap());
+        assert!(gen.contains("fn __aine_main() -> i64 {"), "Unit main 的值 return 未按非 Unit 路径发射");
+        assert!(gen.contains("println!(\"{}\", __aine_main().__disp());"), "缺 main 返回值打印");
+        // 对照: 无值 return 的 Unit main 不打印
+        let src2 = "fn main() {\n    print(1)\n}";
+        let lexed2 = Lexer::new(src2).lex();
+        let parsed2 = Parser::new(&lexed2.tokens, "m2.aine").parse_program();
+        let gen2 = crate::rust_emit::emit_program(&parsed2.program.unwrap());
+        assert!(!gen2.contains("__aine_main().__disp()"), "纯 Unit main 不应打印返回值");
+    }
+
+    #[test]
+    fn rust_emit_sd19_compiled_test_runner() {
+        // 无 main 而有 @test 函数 → 编译型测试入口(输出格式字节镜像宿主 aine test)
+        let src = "@test\nfn t_ok() -> Result<i32, String> {\n    return Ok(1)\n}\n@test\nfn t_unit() {\n    print(1)\n}\nfn helper() -> i32 {\n    return 0\n}";
+        let lexed = Lexer::new(src).lex();
+        let parsed = Parser::new(&lexed.tokens, "suite.aine").parse_program();
+        let program = parsed.program.unwrap();
+        let gen = crate::rust_emit::emit_program_with(
+            &program,
+            crate::rust_emit::LexFacts::resolve(&program),
+            "suite.aine",
+        );
+        assert!(gen.contains("fn __aine_test_main() -> i32 {"), "缺编译型测试入口");
+        assert!(gen.contains("println!(\"运行 2 个测试 ({}):\", \"suite.aine\");"), "缺标题行(路径需与 aine test 同参数)");
+        // Result 型测试: Err = 失败; 非 Result 型: 调用即通过; 非 @test 函数不进测试入口
+        assert!(gen.contains("match t_ok() {"), "缺 Result 型测试分派");
+        assert!(gen.contains("Ok(_) => { println!(\"  ✓ t_ok\"); __passed += 1; }"), "缺通过分支");
+        assert!(gen.contains("Err(__e) => { println!(\"  ✗ t_ok\"); println!(\"      原因: 返回 Err({})\", __e.__disp()); __failed += 1; }"), "缺失败分支");
+        assert!(gen.contains("{ let _ = t_unit(); println!(\"  ✓ t_unit\"); __passed += 1; }"), "缺非 Result 型测试分派");
+        assert!(!gen.contains("helper();"), "非 @test 函数不应进测试入口");
+        assert!(gen.contains("std::process::exit(__aine_test_main());"), "缺退出码汇总");
+        // 对照: 有 main 的程序不生成测试入口
+        let src2 = "fn main() {\n    print(1)\n}\n@test\nfn t_x() {\n    print(2)\n}";
+        let lexed2 = Lexer::new(src2).lex();
+        let parsed2 = Parser::new(&lexed2.tokens, "m.aine").parse_program();
+        let gen2 = crate::rust_emit::emit_program(&parsed2.program.unwrap());
+        assert!(!gen2.contains("__aine_test_main"), "有 main 时不应生成测试入口");
+    }
 }

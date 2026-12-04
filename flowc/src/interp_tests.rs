@@ -432,7 +432,8 @@ fn main() {
     #[test]
     fn test_suite_example_all_pass() {
         // M23 验收：examples/testdemo.aine 的 5 个 @test 全部通过
-        let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "examples", "testdemo.aine"].iter().collect();
+        // (SD-18 仓库整理后该文件归档至 examples/_archive/，路径随之更正)
+        let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "examples", "_archive", "testdemo.aine"].iter().collect();
         let src = crate::read_source_with_modules(&path).unwrap();
         let lexed = Lexer::new(&src).lex();
         assert!(!lexed.diagnostics.has_errors(), "lex: {:?}", lexed.diagnostics.diagnostics);

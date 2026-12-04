@@ -1,0 +1,9 @@
+@global var g: i64 = 1
+
+fn f(g: i64) -> i64 {
+    return g + 1
+}
+
+fn main() {
+    print(f(5))
+}

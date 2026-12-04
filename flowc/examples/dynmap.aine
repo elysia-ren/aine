@@ -1,0 +1,71 @@
+// dynmap —— SD-19 动态容器差分语料(D16 与宿主字节一致)
+// 覆盖: 裸 Map/Vec 注解 = 容器契约 + 动态元素; 值全为变量的混装 Map.new();
+//       get + 类型化缺省收窄(i64/bool/String/Vec); 拷出模式; 同构 Map 作为裸 Map 返回;
+//       数组字面量值语义; 动态值 → 具体元素容器(Vec<Map>)。
+struct Rec {
+    name: String
+    tags: Vec<String>
+}
+
+// 裸 Map 注解 = 容器契约 + 动态元素
+fn pick(m: Map, k: String) -> String {
+    let s = m.get(k).unwrap_or("")
+    return s
+}
+
+// 混装 Map.new()(值全是变量 — 变量表为空的预扫看不见, 需试发射探测)
+fn profile(name: String, recursive: bool, rules: Vec<String>) -> Map {
+    var m = Map.new()
+    m.set("name", name)
+    m.set("recursive", recursive)
+    m.set("rules", rules)
+    return m
+}
+
+// 同构 Map 作为裸 Map 返回(具体元素 → 动态元素收敛)
+fn parts(n: i32) -> Map {
+    var out = Map.new()
+    out.set("a", n * 2)
+    out.set("b", n + 1)
+    return out
+}
+
+// 动态值 → 具体元素容器(逐元素收敛)
+fn rows(src: Map) -> Vec<Map> {
+    let arr = src.get("rows").unwrap_or([])
+    return arr
+}
+
+fn main() {
+    let m = profile("demo", true, ["x", "y"])
+    print(m.get("name").unwrap_or("?"))
+    print(m.get("recursive").unwrap_or(false))
+    print(m.get("count").unwrap_or(0))
+    let tags = m.get("rules").unwrap_or([])
+    var i = 0
+    while i < tags.len() {
+        print(tags[i])
+        i += 1
+    }
+    let p = parts(20)
+    print(p.get("a").unwrap_or(0) + p.get("b").unwrap_or(0))
+    var src = Map.new()
+    src.set("rows", [profile("r1", false, []), profile("r2", true, ["z"])])
+    let rs = rows(src)
+    print(rs.len())
+    print(rs[1].get("name").unwrap_or(""))
+    print(pick(m, "name") + "/" + pick(m, "missing"))
+    // 拷出模式: Map.new() 局部再接收动态 Map
+    var copy = Map.new()
+    copy = p
+    print(copy.get("a").unwrap_or(-1))
+    // 数组字面量值语义: String 绑定入数组后源绑定仍可用
+    let s = "keep"
+    var xs: Vec<String> = [s]
+    xs.push(s)
+    print(s + ":" + xs[0] + xs[1])
+    let r = Rec { name: s, tags: [s] }
+    print(r.name + "|" + r.tags[0])
+    print(json_encode(profile("j", false, ["q"])))
+    return 0
+}

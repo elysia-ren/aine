@@ -27,8 +27,8 @@ cargo build --release          # 构建宿主
 ## 验证门禁(改完代码必跑)
 
 ```bash
-cargo test --release                       # 186 项(含负向集 + 发射冒烟)
-python conformance/rust_diff.py            # 差分:宿主 vs D16 字节一致(当前 74 过 / 0 败)
+cargo test --release                       # 189 项(含负向集 + 发射冒烟)
+python conformance/rust_diff.py            # 差分:宿主 vs D16 字节一致(当前 81 过 / 0 败)
 bash conformance/parse_diff.sh             # 双解析器 AST 一致(13/13)
 aine run examples/transpiler.aine          # 自举编译器自测(32 案)
 ```
@@ -38,10 +38,10 @@ aine run examples/transpiler.aine          # 自举编译器自测(32 案)
 ```
 src/            宿主实现(lexer/parser/resolve/typeck/interp/rust_emit/lsp/veil/…)
 examples/       自举链 + 差分语料 + UI 应用(见 examples/README.md 地图)
-examples/_archive/  历史调试探针/陈旧变体(38 个,git 历史可查,不参与任何门禁)
+examples/_archive/  历史调试探针/陈旧变体(37 个,git 历史可查,不参与任何门禁)
 conformance/    差分驱动(rust_diff.py / parse_diff.sh)+ conf_*.aine 语料
 stdlib/         Aine 标准库(模块按名加载)
-docs/           IDE 架构 / 语法 / 标准库 API
+docs/           IDE 架构 / 语法 / 标准库 API(STD_API_SPEC.md 含内建签名表)
 ```
 
 ## 三层实现与差分

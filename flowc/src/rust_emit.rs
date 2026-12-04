@@ -5,7 +5,10 @@
 //! 值语义 = 容器赋值/传参 .clone();Map 插入序(__Map);D15 字符语义;W34 缺臂 = rustc 原生拒绝。
 
 use crate::ast::*;
+use crate::hir::{Resolution, Symbol, SymbolId, SymbolKind};
+use crate::token::Span;
 use std::collections::HashMap as StdMap;
+use std::collections::HashSet;
 
 // 块尾模式: Stmt=语句位(恒分号) FnBody=函数体(cur_ret 决定) Expr=表达式位(infer 决定)
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +126,55 @@ fn __read_line() -> String { let mut b = String::new(); use std::io::BufRead; st
 fn __write_file(p: &str, c: &str) -> bool { std::fs::write(p, c).is_ok() }
 fn __append_file(p: &str, c: &str) -> bool { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { f.write_all(c.as_bytes()).is_ok() } else { false } }
 fn __file_exists(p: &str) -> bool { std::path::Path::new(p).exists() }
+fn __file_rename(f: &str, t: &str) -> bool { std::fs::rename(f, t).is_ok() }
+fn __dir_create(p: &str) -> bool { std::fs::create_dir_all(p).is_ok() }
+fn __file_delete(p: &str) -> bool { std::fs::remove_file(p).is_ok() }
+fn __file_size(p: &str) -> i64 { match std::fs::metadata(p) { Ok(m) => m.len() as i64, Err(_) => -1 } }
+fn __file_mtime(p: &str) -> i64 {
+    match std::fs::metadata(p).and_then(|m| m.modified()) {
+        Ok(t) => t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+fn __is_dir(p: &str) -> bool { std::path::Path::new(p).is_dir() }
+fn __proc_run(prog: &str, args: &Vec<String>, stdin_text: &str) -> __Val {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new(prog);
+    for a in args.iter() {
+        cmd.arg(a);
+    }
+    let spawned = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            let mut m = __Map::<__Val>::new();
+            m.insert("exit".to_string(), __Val::I(-127));
+            m.insert("stdout".to_string(), __Val::S(format!("[proc_run error: {}]", e)));
+            return __Val::M(m);
+        }
+    };
+    if let Some(mut sin) = child.stdin.take() {
+        let _ = sin.write_all(stdin_text.as_bytes());
+    }
+    match child.wait_with_output() {
+        Ok(out) => {
+            let mut m = __Map::<__Val>::new();
+            m.insert("exit".to_string(), __Val::I(out.status.code().unwrap_or(-1) as i64));
+            m.insert("stdout".to_string(), __Val::S(String::from_utf8_lossy(&out.stdout).to_string()));
+            __Val::M(m)
+        }
+        Err(e) => {
+            let mut m = __Map::<__Val>::new();
+            m.insert("exit".to_string(), __Val::I(-126));
+            m.insert("stdout".to_string(), __Val::S(format!("[proc_run wait error: {}]", e)));
+            __Val::M(m)
+        }
+    }
+}
 fn __b64_encode_bytes(v: &Vec<i64>) -> String {
     let bytes: Vec<u8> = v.iter().map(|x| *x as u8).collect();
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -243,6 +295,88 @@ fn __val_idx(v: &__Val, i: i64) -> __Val {
         _ => __Val::N,
     }
 }
+// ---- 动态值入槽契约(SD-19) ----
+// 动态值进入注解槽位时族别须相符(与宿主 contract_mismatch 同规则); 不符 = 运行时错误。
+// 不做数值改表示、不做显示化落串: 注解是契约, 不是转换器。
+fn __ck_panic(want: &str, got: &__Val) -> ! {
+    eprintln!("注解契约不符: 期望 {}, 实得 {}", want, got.__disp());
+    std::process::exit(101);
+}
+fn __ck_i(v: __Val) -> i64 { match v { __Val::I(x) => x, o => __ck_panic("i64", &o) } }
+fn __ck_f(v: __Val) -> f64 { match v { __Val::F(x) => x, o => __ck_panic("f64", &o) } }
+fn __ck_b(v: __Val) -> bool { match v { __Val::B(x) => x, o => __ck_panic("bool", &o) } }
+fn __ck_s(v: __Val) -> String { match v { __Val::S(s2) => s2, o => __ck_panic("String", &o) } }
+fn __ck_m(v: __Val) -> __Map<__Val> { match v { __Val::M(m) => m, o => __ck_panic("Map", &o) } }
+fn __ck_ve(v: __Val) -> Vec<__Val> { match v { __Val::V(items) => items, o => __ck_panic("Vec", &o) } }
+// 动态值 -> 元素逐一检查的具体容器
+fn __ck_vec<T>(v: __Val, f: fn(__Val) -> T) -> Vec<T> {
+    match v { __Val::V(items) => items.into_iter().map(f).collect(), o => __ck_panic("Vec", &o) }
+}
+impl Default for __Val { fn default() -> Self { __Val::N } }
+// ---- 动态值运算(镜像宿主对动态值的运算规则: interp truthy / arith_op / compare / 一元) ----
+fn __val_err(msg: &str) -> ! { eprintln!("{}", msg); std::process::exit(101); }
+fn __val_truthy(v: &__Val) -> bool {
+    match v { __Val::B(b) => *b, __Val::I(i) => *i != 0, __Val::N => false, _ => true }
+}
+fn __val_num_f(v: &__Val) -> f64 { match v { __Val::I(i) => *i as f64, __Val::F(f) => *f, _ => 0.0 } }
+fn __val_int(v: &__Val) -> i64 { match v { __Val::I(i) => *i, __Val::F(f) => *f as i64, __Val::B(b) => *b as i64, _ => 0 } }
+// op: 0加 1减 2乘 3除 4取余(按引用取操作数: 循环体内动态值可复用)
+fn __val_arith(op: u8, a: &__Val, b: &__Val) -> __Val {
+    match (a, b) {
+        (__Val::I(x), __Val::I(y)) => {
+            let (x, y) = (*x, *y);
+            let v = match op {
+                0 => x.wrapping_add(y),
+                1 => x.wrapping_sub(y),
+                2 => x.wrapping_mul(y),
+                3 => {
+                    if y == 0 { __val_err("除零错误"); }
+                    if x == i64::MIN && y == -1 { __val_err("除法溢出: i64 最小值除以 -1"); }
+                    x.wrapping_div(y)
+                }
+                _ => {
+                    if y == 0 { __val_err("除零错误"); }
+                    if x == i64::MIN && y == -1 { __val_err("取余溢出: i64 最小值对 -1"); }
+                    x.wrapping_rem(y)
+                }
+            };
+            __Val::I(v)
+        }
+        (__Val::F(_), __Val::F(_)) | (__Val::F(_), __Val::I(_)) | (__Val::I(_), __Val::F(_)) => {
+            let (x, y) = (__val_num_f(a), __val_num_f(b));
+            __Val::F(match op { 0 => x + y, 1 => x - y, 2 => x * y, 3 => x / y, _ => x % y })
+        }
+        (__Val::S(x), __Val::S(y)) if op == 0 => __Val::S(x.clone() + y),
+        _ => __val_err("算术运算要求数值"),
+    }
+}
+// op: 0小于 1小于等于 2大于 3大于等于(双字符串按字典序; 其余按数值, 非数值记 0)
+fn __val_cmp(op: u8, a: &__Val, b: &__Val) -> bool {
+    use std::cmp::Ordering::*;
+    let (x, y) = match (a, b) {
+        (__Val::S(xs), __Val::S(ys)) => {
+            return matches!((op, xs.cmp(ys)), (0, Less) | (1, Less) | (1, Equal) | (2, Greater) | (3, Greater) | (3, Equal));
+        }
+        _ => (__val_num_f(a), __val_num_f(b)),
+    };
+    match op { 0 => x < y, 1 => x <= y, 2 => x > y, _ => x >= y }
+}
+fn __val_neg(v: &__Val) -> __Val {
+    match v {
+        __Val::I(i64::MIN) => __val_err("取负溢出: i64 最小值"),
+        __Val::I(i) => __Val::I(-*i),
+        __Val::F(f) => __Val::F(-*f),
+        _ => __val_err("一元负号要求数值"),
+    }
+}
+fn __val_not(v: &__Val) -> bool { match v { __Val::B(b) => !b, _ => __val_err("! 要求 bool") } }
+// 具体元素容器 -> 动态元素容器(From 族仅覆盖标量元素)
+fn __m_dyn<V: Into<__Val>>(m: __Map<V>) -> __Map<__Val> {
+    let mut o = __Map::new();
+    for (k, v) in m.keys.into_iter().zip(m.vals.into_iter()) { o.insert(k, v.into()); }
+    o
+}
+fn __v_dyn<T: Into<__Val>>(v: Vec<T>) -> Vec<__Val> { v.into_iter().map(|x| x.into()).collect() }
 fn __json_decode(s: &str) -> __Val {
     match __json_decode_val(s) {
         Ok(v) => v,
@@ -1099,9 +1233,67 @@ fn default_value(t: &RTy) -> String {
     }
 }
 
+/// 发射可用的词法事实 —— 宿主前端 resolve 的产物(与门禁同一次 resolve, 不重算):
+/// 每个标识符出现位绑定到哪个符号、符号是全局还是局部。发射器据此区分"全局访问"与
+/// "同名局部", 绑定类型按符号键控, 不再按名字猜(同名遮蔽 / 兄弟作用域串扰的根治)。
+pub struct LexFacts {
+    symbols: Vec<Symbol>,
+    idents: StdMap<Span, SymbolId>,
+    bindings: StdMap<Span, SymbolId>,
+}
+
+impl LexFacts {
+    /// 无门禁上下文(单元测试 / 库调用): 自行 resolve 一遍
+    pub fn resolve(p: &Program) -> LexFacts {
+        let r = crate::resolve::Resolver::new(&[]).resolve(p);
+        LexFacts { symbols: r.program.symbols, idents: r.resolution.idents, bindings: r.resolution.bindings }
+    }
+    /// 门禁上下文(main.rs): 复用门禁已算好的符号表与 Resolution
+    pub fn from_resolution(symbols: Vec<Symbol>, resolution: &Resolution) -> LexFacts {
+        LexFacts { symbols, idents: resolution.idents.clone(), bindings: resolution.bindings.clone() }
+    }
+    fn sym_at(&self, span: Span) -> Option<SymbolId> { self.idents.get(&span).copied() }
+    fn binding_at(&self, span: Span) -> Option<SymbolId> { self.bindings.get(&span).copied() }
+    fn is_global_sym(&self, id: SymbolId) -> bool {
+        matches!(self.symbols.get(id).map(|s| s.kind), Some(SymbolKind::Global))
+    }
+    /// 局部类符号(形参 / let / for / 闭包形参 / 组件状态 / 属性): 类型来自发射期绑定表
+    fn is_local_sym(&self, id: SymbolId) -> bool {
+        matches!(self.symbols.get(id).map(|s| s.kind), Some(
+            SymbolKind::Param | SymbolKind::Local | SymbolKind::State | SymbolKind::Prop
+            | SymbolKind::ClosureParam | SymbolKind::ForPattern))
+    }
+}
+
+/// 函数级预分析结论(发射前算定, 见 analyze_fn)
+#[derive(Clone, Default, PartialEq)]
+struct FnFacts {
+    /// 混装 Map: 出现 ≥2 种值型的无注解 `Map.new()` 绑定(按绑定符号键控) -> __Map<__Val>
+    dyn_maps: HashSet<SymbolId>,
+    /// 首个值 `return` 的类型(未声明返回型的函数据此定型; 宿主 CLI 对 main 打印该值)
+    first_val_ret: Option<RTy>,
+}
+
+/// 预分析遍历的收集器
+struct WalkCtx {
+    /// 无注解 `let x = Map.new()` 的绑定符号
+    map_new: Vec<SymbolId>,
+    /// 这些绑定上的 `set` 值类型
+    sets: Vec<(SymbolId, RTy)>,
+    /// 这些绑定上的 `get(..).unwrap_or(缺省)` 缺省类型(与 set 值型并案判混装)
+    ors: Vec<(SymbolId, RTy)>,
+    first_val_ret: Option<RTy>,
+}
+
+/// 绑定表条目: 符号键控(真实绑定) + 名字(合成绑定 / 闭包形参 / 未解析出现位的回退)
+#[derive(Clone)]
+struct Bind { sym: Option<SymbolId>, name: String, ty: RTy }
+
 struct Emitter {
     fns: StdMap<String, Vec<RTy>>,
     fn_ret: StdMap<String, RTy>,
+    /// 生效形参型(bind_params 的结论; 未注解形参缺省 i64, 谎言兜底得 Box<dyn Fn>)
+    param_ty: StdMap<String, Vec<RTy>>,
     structs: StdMap<String, Vec<(String, RTy)>>,
     enums: StdMap<String, Vec<(String, usize)>>,
     variant_types: StdMap<String, Vec<RTy>>,
@@ -1113,8 +1305,14 @@ struct Emitter {
     global_defs: Vec<crate::ast::GlobalStateDef>,
     /// 模式解构临时绑定计数
     tmp_n: usize,
-    /// 异构 Map(W54-b): 检测到混装的未注解 Map 变量名 -> 发射为 __Map<__Val>
-    dyn_maps: Vec<String>,
+    /// 当前函数内判为混装的未注解 Map 绑定(W54-b; 预分析结论, 按绑定符号键控)
+    dyn_maps: HashSet<SymbolId>,
+    /// 全体函数的预分析结论(按函数名)
+    fn_facts: StdMap<String, FnFacts>,
+    /// 词法事实(宿主 resolve 产物)
+    facts: LexFacts,
+    /// 源路径(编译型测试入口的标题行与宿主 `aine test` 同参数)
+    src_path: String,
     /// SD-16: ui{} 块引用的回调名(Button 第二参) — 顶层 __cb_* 包装发射用
     ui_cbs: Vec<String>,
     /// SD-16: ui 块内控件临时变量计数(每 UiOp 复位)
@@ -1132,7 +1330,8 @@ struct Emitter {
     /// SD-16b: db.insert 引用的 struct 名(序列化器按需发放)
     db_json_targets: Vec<String>,
     loop_depth: usize,
-    vars: Vec<(String, RTy)>,
+    /// 绑定表(符号优先, 名字回退)
+    vars: Vec<Bind>,
     cur_ret: RTy,
     cur_is_main: bool,
 }
@@ -1147,10 +1346,11 @@ struct UiPendingCb {
 }
 
 impl Emitter {
-    fn new() -> Self {
+    fn new(facts: LexFacts) -> Self {
         Emitter {
             fns: StdMap::new(),
             fn_ret: StdMap::new(),
+            param_ty: StdMap::new(),
             structs: StdMap::new(),
             enums: StdMap::new(),
             variant_types: StdMap::new(),
@@ -1158,7 +1358,10 @@ impl Emitter {
             globals: StdMap::new(),
             global_defs: Vec::new(),
             tmp_n: 0,
-            dyn_maps: Vec::new(),
+            dyn_maps: HashSet::new(),
+            fn_facts: StdMap::new(),
+            facts,
+            src_path: String::new(),
             ui_cbs: Vec::new(),
             ui_n: 0,
             components: Vec::new(),
@@ -1303,6 +1506,9 @@ impl Emitter {
                     "f32" | "f64" => RTy::F64,
                     "bool" => RTy::Bool,
                     "char" | "String" => RTy::Str,
+                    // SD-14(注解即契约): 裸容器注解(Map/Vec 无类型参数) = 容器种类是契约, 元素动态
+                    "Map" => RTy::Map(Box::new(RTy::Named("__Val".into()))),
+                    "Vec" => RTy::Vec(Box::new(RTy::Named("__Val".into()))),
                     // SD-16b: 未定义类型(UNKNOWN_TYPE 警告级, 如例子里的 AppError)
                     // 映射为 String 使产物可编译 — 解释器侧本就是动态值。
                     // collect 的预扫描保证 structs/enums 已含全量类型宇宙(含 module 展开)
@@ -1331,15 +1537,61 @@ impl Emitter {
         t.as_ref().map(|t| self.ty_of(t)).unwrap_or(RTy::Unknown)
     }
 
-    fn var_ty(&self, name: &str) -> RTy {
-        // 异构 Map 覆盖优先(扫描检测到的混装; Let 的 concrete 化注册会被它纠正)
-        if self.dyn_maps.iter().any(|n| n == name) {
+    /// 该出现位是否为全局访问: 有词法事实时按符号种类(局部遮蔽全局即判局部);
+    /// 无(合成 Ident / 未解析)时按名回退
+    fn is_global_occ(&self, occ: Option<Span>, name: &str) -> bool {
+        match occ.and_then(|s| self.facts.sym_at(s)) {
+            Some(id) => self.facts.is_global_sym(id),
+            None => self.globals.contains_key(name),
+        }
+    }
+
+    /// 该出现位绑定的是否为判为混装的 Map(按绑定符号)
+    fn is_dyn_map_occ(&self, occ: Option<Span>) -> bool {
+        match occ.and_then(|s| self.facts.sym_at(s)) {
+            Some(id) => self.dyn_maps.contains(&id),
+            None => false,
+        }
+    }
+
+    /// 空容器字面量(`Map.new()` / `[]`): 元素类型无约束点
+    fn is_empty_container_lit(e: &Expr) -> bool {
+        Self::is_map_new(e) || matches!(e, Expr::Array(items) if items.is_empty())
+    }
+
+    /// 动态值 `unwrap_or` 的缺省实参 → `__Val`(空容器字面量以 turbofish 定型)
+    fn val_default(&mut self, args: &[CallArg]) -> String {
+        let Some(a) = args.first() else { return "__Val::N".to_string() };
+        match self.infer(&a.expr) {
+            RTy::Map(v) if matches!(*v, RTy::Unknown) && Self::is_map_new(&a.expr) => "__Val::from(__Map::<__Val>::new())".to_string(),
+            RTy::Vec(v) if matches!(*v, RTy::Unknown) && Self::is_empty_container_lit(&a.expr) => "__Val::from(Vec::<__Val>::new())".to_string(),
+            RTy::Named(n) if n == "__Val" => self.expr(&a.expr),
+            RTy::Unit => "__Val::N".to_string(),
+            _ => format!("__Val::from({})", self.expr(&a.expr)),
+        }
+    }
+
+    /// 绑定类型查询: 符号优先(精确到声明), 其后按名回退(合成绑定 / 闭包形参 / 未解析出现位)。
+    /// 出现位已解析到非局部符号(全局 / 函数 / 内建)时不按名回退 —— 同名局部是另一个绑定。
+    fn lookup(&self, occ: Option<Span>, name: &str) -> Option<RTy> {
+        if let Some(id) = occ.and_then(|s| self.facts.sym_at(s)) {
+            if let Some(b) = self.vars.iter().rev().find(|b| b.sym == Some(id)) {
+                return Some(b.ty.clone());
+            }
+            if !self.facts.is_local_sym(id) {
+                return None;
+            }
+        }
+        self.vars.iter().rev().find(|b| b.name == name).map(|b| b.ty.clone())
+    }
+
+    fn var_ty(&self, occ: Option<Span>, name: &str) -> RTy {
+        // 异构 Map 覆盖优先(预分析判定; Let 的 concrete 化注册会被它纠正)
+        if self.is_dyn_map_occ(occ) {
             return RTy::Map(Box::new(RTy::Named("__Val".into())));
         }
-        for (n, t) in self.vars.iter().rev() {
-            if n == name {
-                return t.clone();
-            }
+        if let Some(t) = self.lookup(occ, name) {
+            return t;
         }
         if let Some(r) = self.fn_ret.get(name) {
             if !matches!(r, RTy::Unit) {
@@ -1348,15 +1600,19 @@ impl Emitter {
         }
         // cli_args 注入全局: Vec<String>
         if name == "cli_args" { return RTy::Vec(Box::new(RTy::Str)); }
-        // @global 回退(局部遮蔽全局)
-        if let Some(t) = self.globals.get(name) {
-            return t.clone();
+        // @global 回退(仅当该出现位确为全局访问)
+        if self.is_global_occ(occ, name) {
+            if let Some(t) = self.globals.get(name) {
+                return t.clone();
+            }
         }
         RTy::Unknown
     }
 
-    fn set_var(&mut self, name: &str, ty: RTy) {
-        self.vars.push((name.to_string(), ty));
+    /// 绑定登记: occ = 声明位 span(let 语句 / 形参 / for 模式), 解析不到符号时仅按名登记
+    fn set_var(&mut self, occ: Option<Span>, name: &str, ty: RTy) {
+        let sym = occ.and_then(|s| self.facts.binding_at(s));
+        self.vars.push(Bind { sym, name: name.to_string(), ty });
     }
 
     // 变体名反查: 变体名 -> (枚举名, 载荷数)
@@ -1374,10 +1630,210 @@ impl Emitter {
         matches!(t, RTy::Named(n) if n == "__Val")
     }
 
-    fn ident_emit(&self, name: &str) -> String {
+    /// 绑定声明位 span: 仅标识符模式可定位(for / match / 解构)
+    fn pat_span(p: &Pattern) -> Option<Span> {
+        match p { Pattern::Ident { span, .. } => Some(*span), _ => None }
+    }
+
+    /// `Map.new()` 调用表达式
+    fn is_map_new(e: &Expr) -> bool {
+        matches!(e, Expr::Call { callee, args, .. }
+            if args.is_empty()
+            && matches!(&**callee, Expr::Field { base, field, .. } if field == "new"
+                && matches!(&**base, Expr::Ident { name, .. } if name == "Map")))
+    }
+
+    /// 形参定型 + 绑定登记(发射与预分析共用)。诚实函数型注解直用 fn 指针(fn item 调用位
+    /// 自动强转); 原始型"谎言"形参被当函数调用 → Box<dyn Fn>; 未注解形参缺省 i64。
+    fn bind_params(&mut self, f: &FnDef) -> Vec<String> {
+        // W54-e: 被当函数调用的形参 -> Box<dyn Fn>(宿主: 形参注解可为谎言)
+        let pnames: Vec<String> = f.sig.params.iter().map(|p| p.name.clone()).collect();
+        let mut calls: Vec<(String, Vec<Expr>)> = Vec::new();
+        self.scan_called_params_expr(&Expr::Block(Box::new(f.body.clone())), &pnames, &mut calls);
+        let mut tys: Vec<RTy> = Vec::new();
+        let decls: Vec<String> = f.sig
+            .params
+            .iter()
+            .map(|p| {
+                let t0 = self.ty_of_opt(&p.ty);
+                let t = if matches!(t0, RTy::Unknown) { RTy::I64 } else { t0 };
+                let occ = Some(p.span);
+                if matches!(&t, RTy::FnPtr(_, _)) {
+                    tys.push(t.clone());
+                    self.set_var(occ, &p.name, t.clone());
+                    return format!("mut {}: {}", esc_name(&p.name), t.rust_str());
+                }
+                // 谎言兜底仅对原始型注解生效(容器/枚举注解诚实, 恒按注解)
+                let primitive_lie = matches!(t, RTy::I64 | RTy::F64 | RTy::Bool | RTy::Str);
+                let call_hit = calls.iter().find(|(cn, _)| *cn == p.name).map(|(_, cargs)| cargs.clone());
+                if primitive_lie && call_hit.is_some() {
+                    let cargs = call_hit.unwrap();
+                    // 首个调用位的实参类型 -> 动态 Fn 签名; 返回值取外层函数返回型
+                    let ats: Vec<String> = cargs.iter().map(|a| {
+                        let t0 = self.infer(a);
+                        let t0 = if matches!(t0, RTy::Unknown) { RTy::I64 } else { t0.unboxed() };
+                        t0.rust_str()
+                    }).collect();
+                    let ret_t = match &self.cur_ret { r if !matches!(r, RTy::Unit) => r.rust_str(), _ => "i64".to_string() };
+                    let fty = format!("Box<dyn Fn({}) -> {}>", ats.join(", "), ret_t);
+                    tys.push(RTy::Named(fty.clone()));
+                    self.set_var(occ, &p.name, RTy::Named(fty.clone()));
+                    return format!("mut {}: {}", esc_name(&p.name), fty);
+                }
+                tys.push(t.clone());
+                self.set_var(occ, &p.name, t.clone());
+                format!("mut {}: {}", esc_name(&p.name), t.rust_str())
+            })
+            .collect();
+        // 生效形参型表(调用点实参入槽用; 含谎言兜底得出的 Box<dyn Fn>)
+        self.param_ty.insert(f.sig.name.clone(), tys);
+        decls
+    }
+
+    /// let 绑定定型 + 登记(发射与预分析共用)。返回 (推断型 it0, 具体化 it, 登记用注解 ann)。
+    /// 注解谎言修复: 初值是动态值而注解声明 __Val 无法满足的类型(用户类型/Option/Result/Box/
+    /// 函数) → 弃注解按动态值寄存; 标量与裸容器注解可由 __ck_* 契约检查满足, 保留(SD-19③)。
+    fn bind_let(&mut self, l: &LetStmt) -> (RTy, RTy, RTy) {
+        let raw = l.pat.ident_name();
+        let ann0 = self.ty_of_opt(&l.ty);
+        match &l.init {
+            Some(e) => {
+                let it0 = self.infer(e);
+                let it = self.concrete(&it0);
+                let ann = if matches!(&it0, RTy::Named(n) if n == "__Val") && !Self::ann_satisfiable(&ann0) { RTy::Unknown } else { ann0 };
+                // 变量表登记: 预分析判为混装的绑定直接按 __Map<__Val> 寄存(该事实须反映在
+                // 绑定表里 — f-string 段重解析会丢标识符 span, 出现位退化为按名回退时也取到真型)
+                if let Some(n) = &raw {
+                    let is_dyn = self.facts.binding_at(l.span).map(|id| self.dyn_maps.contains(&id)).unwrap_or(false);
+                    let reg = if is_dyn {
+                        RTy::Map(Box::new(RTy::Named("__Val".into())))
+                    } else if matches!(ann, RTy::Unknown) {
+                        it.clone()
+                    } else {
+                        ann.clone()
+                    };
+                    self.set_var(Some(l.span), n, reg);
+                }
+                (it0, it, ann)
+            }
+            None => {
+                if let Some(n) = &raw {
+                    self.set_var(Some(l.span), n, ann0.clone());
+                }
+                (RTy::Unknown, ann0.clone(), ann0)
+            }
+        }
+    }
+
+    /// 动态值能否经 __ck_* 满足该注解(可满足 = 保留注解做契约检查)
+    fn ann_satisfiable(t: &RTy) -> bool {
+        match t {
+            RTy::I64 | RTy::F64 | RTy::Bool | RTy::Str | RTy::Map(_) | RTy::Vec(_) => true,
+            RTy::Named(n) => n == "__Val",
+            _ => false,
+        }
+    }
+
+    /// for 模式变量定型 + 登记(发射与预分析共用)
+    fn bind_for(&mut self, pat: &Pattern, iter: &Expr) {
+        let Some(raw) = pat.ident_name() else { return };
+        let t = match self.infer(iter) {
+            RTy::Vec(t) => (*t).clone(),
+            RTy::Str => RTy::Str,
+            _ => RTy::I64,
+        };
+        self.set_var(Self::pat_span(pat), &raw, t);
+    }
+
+    /// 入槽换装 —— 在"值进入槽位"的边界上按 (have → want) 处理, 其余原样:
+    ///   · 目标是动态值(`__Val`): 一律汇入动态值(标量 `.into()`; 具体元素容器 `__m_dyn` / `__v_dyn`;
+    ///     空容器字面量直接定型);
+    ///   · 动态值 → 注解槽位(标量 / 裸 Map·Vec / 元素为标量或动态容器的 Vec): 契约检查 `__ck_*`
+    ///     —— 族别不符 = 运行时错误, 与宿主 contract_mismatch 同规则;
+    ///   · 具体元素容器 → 动态元素容器槽位: `__m_dyn` / `__v_dyn`(空容器字面量直接定型)。
+    /// "是否空容器字面量"按 AST 判定: 字面量没有类型约束点, 直接定型比包一层转换更直白。
+    fn coerce_dyn(e: &Expr, code: String, have: &RTy, want: &RTy) -> String {
+        let lit = Self::is_empty_container_lit(e);
+        // 目标 = 动态值
+        if Self::is_dyn_val(want) {
+            return match have {
+                RTy::Named(n) if n == "__Val" => code,
+                RTy::Unit => "__Val::N".to_string(),
+                RTy::I64 | RTy::F64 | RTy::Bool | RTy::Str => format!("__Val::from({})", code),
+                // 已是动态元素容器: 直接包构造(免 __m_dyn/__v_dyn 的逐元素重拷)
+                RTy::Map(h) if Self::is_dyn_val(h) => format!("__Val::M({})", code),
+                RTy::Vec(h) if Self::is_dyn_val(h) => format!("__Val::V({})", code),
+                RTy::Map(_) => if lit { "__Val::from(__Map::<__Val>::new())".to_string() } else { format!("__Val::M(__m_dyn({}))", code) },
+                RTy::Vec(_) => if lit { "__Val::from(Vec::<__Val>::new())".to_string() } else { format!("__Val::V(__v_dyn({}))", code) },
+                _ => code,
+            };
+        }
+        // 源 = 动态值 → 注解槽位: 契约检查
+        if Self::is_dyn_val(have) {
+            return match want {
+                RTy::I64 => format!("__ck_i({})", code),
+                RTy::F64 => format!("__ck_f({})", code),
+                RTy::Bool => format!("__ck_b({})", code),
+                RTy::Str => format!("__ck_s({})", code),
+                RTy::Map(_) => format!("__ck_m({})", code),
+                RTy::Vec(inner) => match Self::ck_fn(inner) { Some(f) => format!("__ck_vec({}, {})", code, f), None => code },
+                _ => code,
+            };
+        }
+        // 源 = 动态元素 Vec → 具体元素 Vec 槽位: 逐元素契约检查
+        if let (RTy::Vec(h), RTy::Vec(inner)) = (have, want) {
+            if Self::is_dyn_val(h) {
+                if let Some(f) = Self::ck_fn(inner) {
+                    return format!("__ck_vec(__Val::V({}), {})", code, f);
+                }
+            }
+        }
+        // 源 = 具体元素容器 → 动态元素容器槽位: 换装(已是动态元素的原样通过)
+        if let (RTy::Map(h), RTy::Map(w)) = (have, want) {
+            if Self::is_dyn_val(w) && !Self::is_dyn_val(h) {
+                return if lit { "__Map::<__Val>::new()".to_string() } else { format!("__m_dyn({})", code) };
+            }
+        }
+        if let (RTy::Vec(h), RTy::Vec(w)) = (have, want) {
+            if Self::is_dyn_val(w) && !Self::is_dyn_val(h) {
+                return if lit { "Vec::<__Val>::new()".to_string() } else { format!("__v_dyn({})", code) };
+            }
+        }
+        code
+    }
+
+    /// 元素槽位 → 契约检查助手(仅标量 / 动态容器元素; 其余 None = 不换装, 交 rustc 报错)
+    fn ck_fn(inner: &RTy) -> Option<&'static str> {
+        match inner {
+            RTy::I64 => Some("__ck_i"),
+            RTy::F64 => Some("__ck_f"),
+            RTy::Bool => Some("__ck_b"),
+            RTy::Str => Some("__ck_s"),
+            RTy::Map(m) if Self::is_dyn_val(m) => Some("__ck_m"),
+            RTy::Vec(v) if Self::is_dyn_val(v) => Some("__ck_ve"),
+            _ => None,
+        }
+    }
+
+    /// SD-19: 按值持有位(数组字面量元素) — String/用户类型/Option/Result 绑定引用拷贝, 新造临时免拷
+    /// (Vec/Map 标识符 expr() 已拷; 闭包型 Box<dyn Fn> 非 Clone, 不碰)
+    fn owned_expr(&mut self, e: &Expr) -> String {
+        let es = self.expr(e);
+        if self.is_fresh_expr(e) || es.ends_with(".clone()") {
+            return es;
+        }
+        let needs = match self.infer(e) {
+            RTy::Str | RTy::Opt(_) | RTy::Res(_, _) | RTy::Vec(_) | RTy::Map(_) => true,
+            RTy::Named(n) => n == "__Val" || self.structs.contains_key(&n) || self.enums.contains_key(&n),
+            _ => false,
+        };
+        if needs { format!("{}.clone()", es) } else { es }
+    }
+
+    fn ident_emit(&self, occ: Option<Span>, name: &str) -> String {
         if name == "cli_args" { return "__cli_args()".into(); }
-        // @global: 经互斥守卫解引用位(读/写/方法变异/字段统一形态)
-        if self.globals.contains_key(name) {
+        // @global: 经互斥守卫解引用位(写 / 变异接收者 / 可赋值位)
+        if self.is_global_occ(occ, name) {
             return format!("(*__g_{}())", esc_name(name));
         }
         if let Some((en, ar)) = self.variant_of(name) {
@@ -1422,6 +1878,7 @@ impl Emitter {
 
     pub fn emit_program(&mut self, p: &Program) -> String {
         self.collect(p);
+        // 全局类型须先入表(预分析里的 infer 会查全局), 再做全体函数预分析
         let mut out = String::from(PRELUDE);
         out.push_str("\n// ---- 用户代码 ----\n");
         for item in &p.items {
@@ -1478,6 +1935,7 @@ impl Emitter {
             g_acc.push_str(")).lock().unwrap()\n}\n\n");
         }
         out.push_str(&g_acc);
+        self.analyze_all(p);
         for item in &p.items {
             match item {
                 Item::Fn(f) => out.push_str(&self.emit_fn(f)),
@@ -1531,6 +1989,43 @@ impl Emitter {
                 esc_name(n),
                 esc_name(n)
             ));
+        }
+        // SD-19: 无 main 而有 @test 函数 → 编译型测试入口(输出字节镜像宿主 `aine test`)。
+        // 已登记分歧: 各测试共享进程状态(宿主每测试一个全新解释器); 运行时错误直接退出, 不续跑后续测试。
+        let tests: Vec<String> = p
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Fn(f) if f.attributes.iter().any(|a| a == "test") => Some(f.sig.name.clone()),
+                _ => None,
+            })
+            .collect();
+        if !tests.is_empty() && !self.fns.contains_key("main") {
+            out.push_str("fn __aine_test_main() -> i32 {\n");
+            out.push_str(&format!(
+                "    println!(\"运行 {} 个测试 ({{}}):\", {});\n",
+                tests.len(),
+                rust_str_lit(&self.src_path)
+            ));
+            out.push_str("    let mut __passed: i32 = 0;\n    let mut __failed: i32 = 0;\n");
+            for t in &tests {
+                let name = esc_name(t);
+                match self.fn_ret.get(t).cloned().unwrap_or(RTy::Unit) {
+                    // Result 型测试: Err = 失败(宿主: 原因: 返回 Err(<display>))
+                    RTy::Res(_, _) => out.push_str(&format!(
+                        "    match {}() {{\n        Ok(_) => {{ println!(\"  ✓ {}\"); __passed += 1; }}\n        Err(__e) => {{ println!(\"  ✗ {}\"); println!(\"      原因: 返回 Err({{}})\", __e.__disp()); __failed += 1; }}\n    }}\n",
+                        name, t, t
+                    )),
+                    _ => out.push_str(&format!(
+                        "    {{ let _ = {}(); println!(\"  ✓ {}\"); __passed += 1; }}\n",
+                        name, t
+                    )),
+                }
+            }
+            out.push_str("    println!(\"测试结果: {} 通过, {} 失败 (共 {} 个)\", __passed, __failed, ");
+            out.push_str(&format!("{}", tests.len()));
+            out.push_str(");\n    if __failed == 0 { 0 } else { 1 }\n}\n\n");
+            out.push_str("fn main() {\n    std::process::exit(__aine_test_main());\n}\n\n");
         }
         out
     }
@@ -1729,78 +2224,268 @@ impl Emitter {
         }
     }
 
+    /// 全体函数预分析至不动点(未声明返回型的函数可互相调用, 首个值 return 的类型需迭代传播)
+    fn analyze_all(&mut self, p: &Program) {
+        let fns: Vec<FnDef> = p.items.iter().filter_map(|it| match it { Item::Fn(f) => Some(f.clone()), _ => None }).collect();
+        for _ in 0..=fns.len() {
+            let mut changed = false;
+            for f in &fns {
+                let facts = self.analyze_fn(f);
+                if f.sig.ret.is_none() {
+                    let new = facts.first_val_ret.clone().unwrap_or(RTy::Unit);
+                    if self.fn_ret.get(&f.sig.name).map(|t| t.rust_str()) != Some(new.rust_str()) {
+                        self.fn_ret.insert(f.sig.name.clone(), new);
+                        changed = true;
+                    }
+                }
+                self.fn_facts.insert(f.sig.name.clone(), facts);
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// 函数级预分析 —— 发射前的一次纯 AST 遍历(不产代码)。绑定定型与发射共用同一套规则
+    /// (bind_params / bind_let / bind_for / register_pattern_binds), 结论按绑定符号键控:
+    ///   ① 混装 Map: 无注解 `Map.new()` 绑定上出现 ≥2 种值型 → 该绑定发射为 __Map<__Val>;
+    ///   ② 首个值 return 的类型 → 未声明返回型的函数返回型(宿主 CLI 对 main 打印该值)。
+    /// 被判混装的 Map 会改变其取值类型, 故迭代到结论不再变化为止。
+    fn analyze_fn(&mut self, f: &FnDef) -> FnFacts {
+        let saved_vars = std::mem::take(&mut self.vars);
+        let saved_dyn = std::mem::take(&mut self.dyn_maps);
+        let saved_ret = std::mem::replace(&mut self.cur_ret, RTy::Unit);
+        let saved_main = self.cur_is_main;
+        self.cur_is_main = f.sig.name == "main";
+        let mut facts = FnFacts::default();
+        loop {
+            self.cur_ret = match f.sig.ret.as_ref() {
+                Some(t) => {
+                    let rt = self.ty_of(t);
+                    if matches!(rt, RTy::Unknown) { RTy::I64 } else { rt }
+                }
+                None => self.fn_ret.get(&f.sig.name).cloned().unwrap_or(RTy::Unit),
+            };
+            self.vars.clear();
+            self.dyn_maps = facts.dyn_maps.clone();
+            self.bind_params(f);
+            let mut ctx = WalkCtx { map_new: Vec::new(), sets: Vec::new(), ors: Vec::new(), first_val_ret: None };
+            self.walk_block(&f.body, &mut ctx);
+            let mut next = facts.dyn_maps.clone();
+            let mut added = false;
+            for id in &ctx.map_new {
+                // 值型全集 = set 值型 ∪ get 缺省型(异族 unwrap_or 缺省即混装 —
+                // 否则 V 被 insert 钉死后与缺省型 rustc 冲突 E0308)
+                let mut tys: Vec<String> = Vec::new();
+                for (b, t) in ctx.sets.iter().chain(ctx.ors.iter()) {
+                    if b == id && !matches!(t, RTy::Unknown) {
+                        let k = t.rust_str();
+                        if !tys.contains(&k) { tys.push(k); }
+                    }
+                }
+                if tys.len() >= 2 && next.insert(*id) { added = true; }
+            }
+            facts.first_val_ret = ctx.first_val_ret;
+            facts.dyn_maps = next;
+            if !added {
+                break;
+            }
+        }
+        self.vars = saved_vars;
+        self.dyn_maps = saved_dyn;
+        self.cur_ret = saved_ret;
+        self.cur_is_main = saved_main;
+        facts
+    }
+
+    fn walk_block(&mut self, b: &Block, ctx: &mut WalkCtx) {
+        for st in &b.stmts {
+            self.walk_stmt(st, ctx);
+        }
+        if let Some(t) = &b.tail {
+            self.walk_expr(t, ctx);
+        }
+    }
+
+    fn walk_if(&mut self, i: &IfExpr, ctx: &mut WalkCtx) {
+        self.walk_expr(&i.cond, ctx);
+        self.walk_block(&i.then_branch, ctx);
+        match &i.else_branch {
+            Some(e) => match &**e {
+                Expr::Block(b) => self.walk_block(b, ctx),
+                Expr::If(inner) => self.walk_if(inner, ctx),
+                other => self.walk_expr(other, ctx),
+            },
+            None => {}
+        }
+    }
+
+    fn walk_stmt(&mut self, st: &Stmt, ctx: &mut WalkCtx) {
+        match st {
+            // 绑定先于初值遍历登记(与发射同序: 初值发射发生在登记之后)
+            Stmt::Let(l) => {
+                if l.ty.is_none() {
+                    if let (Some(e), Some(id)) = (&l.init, self.facts.binding_at(l.span)) {
+                        if Self::is_map_new(e) { ctx.map_new.push(id); }
+                    }
+                }
+                self.bind_let(l);
+                if let Some(e) = &l.init {
+                    self.walk_expr(e, ctx);
+                }
+            }
+            Stmt::Expr(e) | Stmt::Defer(e) => self.walk_expr(e, ctx),
+            Stmt::Return(Some(e)) => {
+                if ctx.first_val_ret.is_none() {
+                    let t = self.infer(e);
+                    if !matches!(t, RTy::Unit | RTy::Unknown) {
+                        ctx.first_val_ret = Some(t);
+                    }
+                }
+                self.walk_expr(e, ctx);
+            }
+            Stmt::Return(None) | Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::If(i) => self.walk_if(i, ctx),
+            Stmt::While { cond, body, .. } => {
+                self.walk_expr(cond, ctx);
+                self.walk_block(body, ctx);
+            }
+            Stmt::For { pat, iter, body, .. } => {
+                // 与发射同序: 迭代表 → 模式变量登记 → 循环体; 循环结束恢复绑定表
+                let saved = self.vars.clone();
+                self.walk_expr(iter, ctx);
+                self.bind_for(pat, iter);
+                self.walk_block(body, ctx);
+                self.vars = saved;
+            }
+            Stmt::Block(b) => self.walk_block(b, ctx),
+            Stmt::TryCatch(t) => self.walk_block(&t.try_block, ctx),
+        }
+    }
+
+    fn walk_expr(&mut self, e: &Expr, ctx: &mut WalkCtx) {
+        match e {
+            // 混装探测站点: 无注解 `Map.new()` 绑定上的 set 与 unwrap_or 缺省(值型取自真实绑定表)
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Field { base, field, .. } = &**callee {
+                    if field == "set" && args.len() == 2 {
+                        if let Expr::Ident { span, .. } = &**base {
+                            if let Some(id) = self.facts.sym_at(*span) {
+                                if ctx.map_new.contains(&id) {
+                                    let vt = self.infer(&args[1].expr);
+                                    if !matches!(vt, RTy::Unknown) {
+                                        ctx.sets.push((id, vt));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if field == "unwrap_or" && args.len() == 1 {
+                        if let Expr::Call { callee: inner, .. } = &**base {
+                            if let Expr::Field { base: mb, field: mf, .. } = &**inner {
+                                if mf == "get" {
+                                    if let Expr::Ident { span, .. } = &**mb {
+                                        if let Some(id) = self.facts.sym_at(*span) {
+                                            if ctx.map_new.contains(&id) {
+                                                let dt = self.infer(&args[0].expr);
+                                                if !matches!(dt, RTy::Unknown) {
+                                                    ctx.ors.push((id, dt));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 整体赋值同样是元素类型来源: `m = <Map 表达式>` 把右值的值型记入 m 的混装判定
+            Expr::Assign { op: AssignOp::Assign, target, value, .. } => {
+                if let Expr::Ident { span, .. } = &**target {
+                    if let Some(id) = self.facts.sym_at(*span) {
+                        if ctx.map_new.contains(&id) {
+                            match self.infer(value) {
+                                RTy::Map(v) => ctx.sets.push((id, (*v).clone())),
+                                d if Self::is_dyn_val(&d) => ctx.sets.push((id, d)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Match { scrutinee, arms, .. } => {
+                self.walk_expr(scrutinee, ctx);
+                // 臂体绑定注册与发射同序(逐臂累积, 不弹出)
+                let st = self.infer(scrutinee).unboxed();
+                for arm in arms {
+                    self.register_pattern_binds(&arm.pat, &st);
+                    self.walk_expr(&arm.value, ctx);
+                }
+                return;
+            }
+            Expr::Block(b) => return self.walk_block(b, ctx),
+            Expr::If(i) => return self.walk_if(i, ctx),
+            _ => {}
+        }
+        self.walk_children(e, ctx);
+    }
+
+    /// 其余表达式: 递归遍历全部子表达式
+    fn walk_children(&mut self, e: &Expr, ctx: &mut WalkCtx) {
+        match e {
+            Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::FmtStr(_) | Expr::Bool(_)
+            | Expr::Ident { .. } | Expr::Path(_) => {}
+            Expr::Array(items) | Expr::Tuple(items) => {
+                for x in items { self.walk_expr(x, ctx); }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, fe) in fields { self.walk_expr(fe, ctx); }
+            }
+            Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Paren(expr) => self.walk_expr(expr, ctx),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.walk_expr(lhs, ctx);
+                self.walk_expr(rhs, ctx);
+            }
+            Expr::Assign { target, value, .. } => {
+                self.walk_expr(target, ctx);
+                self.walk_expr(value, ctx);
+            }
+            Expr::Call { callee, args, .. } => {
+                self.walk_expr(callee, ctx);
+                for a in args { self.walk_expr(&a.expr, ctx); }
+            }
+            Expr::Field { base, .. } => self.walk_expr(base, ctx),
+            Expr::Index { base, index } => {
+                self.walk_expr(base, ctx);
+                self.walk_expr(index, ctx);
+            }
+            Expr::Range { start, end } => {
+                if let Some(s) = start { self.walk_expr(s, ctx); }
+                if let Some(en) = end { self.walk_expr(en, ctx); }
+            }
+            // 闭包体/任务块/UI 块: 与发射同在当前绑定表下内联遍历
+            Expr::Closure { body, .. } => self.walk_expr(body, ctx),
+            Expr::Go { block, .. } | Expr::UiOp { block, .. } => self.walk_block(block, ctx),
+            Expr::Block(_) | Expr::If(_) | Expr::Match { .. } => {}
+        }
+    }
+
     fn emit_fn(&mut self, f: &FnDef) -> String {
         let name = esc_name(&f.sig.name);
         self.cur_is_main = f.sig.name == "main";
-        self.cur_ret = f.sig.ret.as_ref().map(|t| self.ty_of(t)).unwrap_or(RTy::Unit);
         self.vars.clear();
-        // W54-b: Map 值类型冲突预扫(混装未注解 Map -> __Map<__Val>)
-        self.dyn_maps.clear();
-        {
-            // SD-18: 嵌套 map 变量预收集(let x = Map.new() 的名字集)
-            // 扫描期变量表为空, infer(Ident)=Unknown — set 值为这类变量时按 Map(Unknown) 记型
-            let mut mapnew_lets: Vec<String> = Vec::new();
-            self.scan_mapnew_lets_block(&f.body, &mut mapnew_lets);
-            let mut sets: Vec<(String, RTy)> = Vec::new();
-            self.scan_map_sets_expr_with(&Expr::Block(Box::new(f.body.clone())), &mapnew_lets, &mut sets);
-            let mut per: Vec<(String, Vec<RTy>)> = Vec::new();
-            for (n, t) in sets {
-                if matches!(t, RTy::Unknown) { continue; }
-                match per.iter_mut().find(|(n2, _)| n2 == &n) {
-                    Some((_, ts)) => ts.push(t),
-                    None => per.push((n, vec![t])),
-                }
-            }
-            for (n, ts) in per {
-                let mut uniq: Vec<String> = Vec::new();
-                for t in &ts { let d2 = t.rust_str(); if !uniq.contains(&d2) { uniq.push(d2); } }
-                if uniq.len() >= 2 && !self.dyn_maps.contains(&n) { self.dyn_maps.push(n); }
-            }
-        }
-        // W54-e: 被当函数调用的形参 -> Box<dyn Fn>(宿主: 形参注解可为谎言)
-        let pnames: Vec<String> = f.sig.params.iter().map(|p| p.name.clone()).collect();
-        let mut calls: Vec<(String, Vec<Expr>)> = Vec::new();
-        self.scan_called_params_expr(&Expr::Block(Box::new(f.body.clone())), &pnames, &mut calls);
-        let params: Vec<String> = f
-            .sig
-            .params
-            .iter()
-            .map(|p| {
-                let t = { let t0 = self.ty_of_opt(&p.ty); if matches!(t0, RTy::Unknown) { RTy::I64 } else { t0 } };
-                // 诚实函数型注解直用 fn 指针(fn item 调用位自动强转)
-                if matches!(&t, RTy::FnPtr(_, _)) {
-                    self.set_var(&p.name, t.clone());
-                    return format!("mut {}: {}", esc_name(&p.name), t.rust_str());
-                }
-                // 谎言兜底仅对原始型注解生效(容器/枚举注解诚实, 恒按注解)
-                let primitive_lie = matches!(t, RTy::I64 | RTy::F64 | RTy::Bool | RTy::Str);
-                let call_hit = calls.iter().find(|(cn, _)| *cn == p.name).map(|(_, cargs)| cargs.clone());
-                if primitive_lie && call_hit.is_some() {
-                    let cargs = call_hit.unwrap();
-                    // 首个调用位的实参类型 -> 动态 Fn 签名; 返回值取外层函数返回型
-                    let ats: Vec<String> = cargs.iter().map(|a| {
-                        let t0 = self.infer(a);
-                        let t0 = if matches!(t0, RTy::Unknown) { RTy::I64 } else { t0.unboxed() };
-                        t0.rust_str()
-                    }).collect();
-                    let ret_t = match &self.cur_ret { r if !matches!(r, RTy::Unit) => r.rust_str(), _ => "i64".to_string() };
-                    let fty = format!("Box<dyn Fn({}) -> {}>", ats.join(", "), ret_t);
-                    self.set_var(&p.name, RTy::Named(fty.clone()));
-                    return format!("mut {}: {}", esc_name(&p.name), fty);
-                }
-                self.set_var(&p.name, t.clone());
-                format!("mut {}: {}", esc_name(&p.name), t.rust_str())
-            })
-            .collect();
-        let ret = match &f.sig.ret {
+        self.dyn_maps = self.fn_facts.get(&f.sig.name).map(|x| x.dyn_maps.clone()).unwrap_or_default();
+        // 返回型: 声明型优先; 未声明则取预分析的首个值 return 类型(宿主 CLI 对 main 打印该值)
+        self.cur_ret = match f.sig.ret.as_ref() {
             Some(t) => {
                 let rt = self.ty_of(t);
-                let rt = if matches!(rt, RTy::Unknown) { RTy::I64 } else { rt };
-                self.cur_ret = rt.clone();
-                format!(" -> {}", rt.rust_str())
+                if matches!(rt, RTy::Unknown) { RTy::I64 } else { rt }
             }
-            None => String::new(),
+            None => self.fn_facts.get(&f.sig.name).and_then(|x| x.first_val_ret.clone()).unwrap_or(RTy::Unit),
         };
+        let params = self.bind_params(f);
+        let ret = if matches!(self.cur_ret, RTy::Unit) { String::new() } else { format!(" -> {}", self.cur_ret.rust_str()) };
         if f.sig.name == "main" && !matches!(self.cur_ret, RTy::Unit) {
             // 宿主 CLI 行为: main 返回值(如 Result)会被打印。
             // join 在尾值之前: 语句段 → join → 尾表达式为函数尾(此前 { 全体 } 包裹吞掉尾值
@@ -1829,8 +2514,12 @@ impl Emitter {
                 out.push_str(&format!("    {}\n", tc));
             }
             out.push_str("}\n\n");
-            // 宿主 CLI(SD-13 后): 非 Unit 返回值恒打印(落空也返回缺省值)
-            out.push_str("fn main() {\n    println!(\"{}\", __aine_main().__disp());\n}\n\n");
+            // 宿主 CLI(SD-13 后): 非 Unit 返回值恒打印; 动态返回型下无值 return / 落空 = Unit, 静默
+            if Self::is_dyn_val(&self.cur_ret) {
+                out.push_str("fn main() {\n    let __r = __aine_main();\n    if !matches!(__r, __Val::N) { println!(\"{}\", __r.__disp()); }\n}\n\n");
+            } else {
+                out.push_str("fn main() {\n    println!(\"{}\", __aine_main().__disp());\n}\n\n");
+            }
             return out;
         }
         // SD-17: Unit main 的 join 收敛点(独立语句块包裹, 尾表达式无分号也不撞)
@@ -1895,9 +2584,10 @@ impl Emitter {
                     } else {
                         format!("{}.clone()", self.clone_if_container(e, &t))
                     };
-                    out.push_str(&format!("return {}", rs));
+                    let want = self.cur_ret.clone();
+                    out.push_str(&format!("return {}", Self::coerce_dyn(e, rs, &t, &want)));
                 }
-                None => out.push_str("return"),
+                None => if Self::is_dyn_val(&self.cur_ret) { out.push_str("return __Val::N") } else { out.push_str("return") },
             }
             out.push('\n');
         }
@@ -1928,6 +2618,13 @@ impl Emitter {
                     out.push_str(&format!("{};\n", ts));
                     out.push_str(&format!("{}return {}\n", ind, default_value(&self.cur_ret)));
                 } else {
+                    // 函数尾值 → 声明返回型(入槽换装)
+                    let ts = if mode == BlockMode::FnBody {
+                        let want = self.cur_ret.clone();
+                        Self::coerce_dyn(t, ts, &self.infer(t), &want)
+                    } else {
+                        ts
+                    };
                     out.push_str(&ts);
                     out.push('\n');
                 }
@@ -1943,26 +2640,18 @@ impl Emitter {
                     Pattern::Ident { name, .. } => esc_name(name),
                     _ => "_".into(),
                 };
-                let ann = self.ty_of_opt(&l.ty);
+                let ann0 = self.ty_of_opt(&l.ty);
                 match &l.init {
                     Some(e) => {
-                        let it0 = self.infer(e);
-                        let it = self.concrete(&it0);
-                        // SD-18: 注解谎言修复 — init 是动态值(json_decode 链)而注解声明容器/用户类型
-                        // → 注解不可满足(__Val 无法产出 AVal 等), 弃注解按动态值寄存(镜像宿主动态现实)
-                        let ann = if matches!(&it0, RTy::Named(n) if n == "__Val") && !matches!(ann, RTy::Unknown) { RTy::Unknown } else { ann };
-                        // 变量表登记: 注解优先(空数组字面量的推断会具体化成错误类型)
-                        if matches!(ann, RTy::Unknown) {
-                            self.set_var(&name, it.clone());
-                        } else {
-                            self.set_var(&name, ann.clone());
-                        }
+                        let (it0, it, ann) = self.bind_let(l);
                         let rhs = if matches!(&**e, Expr::Closure { .. }) || self.is_fresh_expr(e) {
                             self.clone_if_container(e, &it)
                         } else {
                             // 值语义: let 初始化 = 拷贝(仅别名可能时; 新造临时免拷)
                             format!("{}.clone()", self.clone_if_container(e, &it))
                         };
+                        // 注解为动态容器而初值为具体元素容器 -> 收敛
+                        let rhs = if matches!(ann, RTy::Unknown) { rhs } else { let a2 = ann.clone(); Self::coerce_dyn(e, rhs, &it0, &a2) };
                         let tstr = if matches!(ann, RTy::Unknown) {
                             it.rust_str()
                         } else {
@@ -1975,7 +2664,7 @@ impl Emitter {
                         // 仅 Opt/Res 构造初始化需要注解(Ok/Err/None 的载荷类型无约束点);
                         // 其余容器推断交给 rustc 从使用点推断(注解反而可能与之冲突)
                         // 异构 Map(dyn): 强制注解 __Map<__Val>(new() 的 V 无约束点)
-                        let is_dyn_map = self.dyn_maps.iter().any(|n| *n == name);
+                        let is_dyn_map = self.facts.binding_at(l.span).map(|id| self.dyn_maps.contains(&id)).unwrap_or(false);
                         if is_dyn_map {
                             format!("{} {}: __Map<__Val> = {};", kw, name, rhs)
                         } else if (matches!(it0, RTy::Opt(_)) || matches!(it0, RTy::Res(_, _))) && Emitter::has_inner_unknown(&it0) {
@@ -1987,14 +2676,14 @@ impl Emitter {
                         }
                     }
                     None => {
-                        let tstr = if matches!(ann, RTy::Unknown) { "_".into() } else { ann.rust_str() };
-                        self.set_var(&name, ann.clone());
+                        self.bind_let(l);
+                        let tstr = if matches!(ann0, RTy::Unknown) { "_".into() } else { ann0.rust_str() };
                         format!(
                             "{} {}: {} = {};",
                             if l.is_mut { "let mut" } else { "let" },
                             name,
                             tstr,
-                            default_value(&ann)
+                            default_value(&ann0)
                         )
                     }
                 }
@@ -2049,8 +2738,12 @@ impl Emitter {
             Stmt::Return(e) => match e {
                 Some(e) => {
                     let t = self.infer(e);
-                    format!("return {};", self.clone_if_container(e, &t))
+                    let code = self.clone_if_container(e, &t);
+                    let want = self.cur_ret.clone();
+                    format!("return {};", Self::coerce_dyn(e, code, &t, &want))
                 }
+                // 动态返回型的函数: 无值 return 即 Unit → N
+                None if Self::is_dyn_val(&self.cur_ret) => "return __Val::N;".into(),
                 None => "return;".into(),
             },
             // 语句位 if 恒补分号(块尾无分号 if 会被 Rust 当尾表达式, 与非Unit返回型冲突)
@@ -2058,7 +2751,7 @@ impl Emitter {
             Stmt::While { cond, body, .. } => {
                 self.loop_depth += 1;
                 // while true 在新 rustc 中被拒,发射 loop
-                let head = if matches!(&**cond, Expr::Bool(true)) { "loop".to_string() } else { format!("while {}", self.expr(cond)) };
+                let head = if matches!(&**cond, Expr::Bool(true)) { "loop".to_string() } else { format!("while {}", self.cond(cond)) };
                 let s = format!("{} {{\n{}}}", head, self.block(body, 1, BlockMode::Stmt));
                 self.loop_depth -= 1;
                 s
@@ -2076,13 +2769,7 @@ impl Emitter {
                     RTy::Vec(_) => format!("for {} in {}.iter().cloned()", name, it_s),
                     _ => format!("for {} in ({}).clone()", name, it_s),
                 };
-                if let RTy::Vec(t) = &it_ty {
-                    self.set_var(&name, (**t).clone());
-                } else if matches!(it_ty, RTy::Str) {
-                    self.set_var(&name, RTy::Str);
-                } else {
-                    self.set_var(&name, RTy::I64);
-                }
+                self.bind_for(pat, iter);
                 self.loop_depth += 1;
                 let body_s = self.block(body, 1, BlockMode::Stmt);
                 self.loop_depth -= 1;
@@ -2100,7 +2787,7 @@ impl Emitter {
 
     fn emit_if(&mut self, i: &IfExpr, depth: usize) -> String {
         let ind = "    ".repeat(depth);
-        let mut out = format!("if {} {{\n", self.expr(&i.cond));
+        let mut out = format!("if {} {{\n", self.cond(&i.cond));
         out.push_str(&self.block(&i.then_branch, depth + 1, BlockMode::Stmt));
         out.push_str(&ind);
         if let Some(e) = &i.else_branch {
@@ -2134,13 +2821,13 @@ impl Emitter {
             Expr::Float(_) => RTy::F64,
             Expr::Bool(_) => RTy::Bool,
             Expr::Str(_) | Expr::FmtStr(_) => RTy::Str,
-            Expr::Ident { name, .. } => {
+            Expr::Ident { name, span } => {
                 if let Some((en, ar)) = self.variant_of(name) {
                     if ar == 0 { return RTy::Named(en); }
                 }
-                self.var_ty(name)
+                self.var_ty(Some(*span), name)
             }
-            Expr::Path(p) => self.var_ty(&p.segments.join("::")),
+            Expr::Path(p) => self.var_ty(None, &p.segments.join("::")),
             Expr::Array(items) => {
                 // 异构数组推断: 混装具体类型 -> Vec<__Val>
                 let mut uniq: Vec<RTy> = Vec::new();
@@ -2158,15 +2845,22 @@ impl Emitter {
             Expr::StructLit { name, .. } => RTy::Named(name.segments.join("::")),
             Expr::Unary { op: UnOp::Neg, expr } => {
                 let t = self.infer(expr);
-                if matches!(t, RTy::F64) { RTy::F64 } else { RTy::I64 }
+                if Self::is_dyn_val(&t) { RTy::Named("__Val".into()) } else if matches!(t, RTy::F64) { RTy::F64 } else { RTy::I64 }
+            }
+            Expr::Unary { op: UnOp::Not, expr } => {
+                let t = self.infer(expr);
+                if Self::is_dyn_val(&t) { RTy::Bool } else { self.infer(expr) }
             }
             Expr::Unary { expr, .. } => self.infer(expr),
             Expr::Binary { op, lhs, rhs } => {
                 let lt = self.infer(lhs);
                 let rt = self.infer(rhs);
+                // 任一侧是动态值: 算术/拼接结果仍是动态值(镜像宿主动态运算), 比较/逻辑得 Bool
+                let dyn_op = Self::is_dyn_val(&lt) || Self::is_dyn_val(&rt);
                 match op {
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
                     | BinOp::And | BinOp::Or => RTy::Bool,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem if dyn_op => RTy::Named("__Val".into()),
                     BinOp::Add if matches!(lt, RTy::Str) || matches!(rt, RTy::Str) => RTy::Str,
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                         if matches!(lt, RTy::F64) || matches!(rt, RTy::F64) { RTy::F64 } else { RTy::I64 }
@@ -2217,6 +2911,8 @@ impl Emitter {
                             };
                         }
                         "unwrap_or" => {
+                            // 动态载荷不收窄: `get(..).unwrap_or(缺省)` 的结果仍是动态值(镜像宿主;
+                            // 类型契约在动态值进入注解槽位时检查, 见 coerce_dyn)
                             return match self.infer(base) {
                                 RTy::Opt(x) => *x,
                                 RTy::Named(n) if n == "__Val" => RTy::Named("__Val".into()),
@@ -2279,6 +2975,9 @@ impl Emitter {
                     if n == "base64_encode" || n == "json_encode" { return RTy::Str; }
                     if n == "json_decode" { return RTy::Named("__Val".into()); }
                     if n == "write_file" || n == "append_file" || n == "write_bytes" || n == "file_exists" { return RTy::Bool; }
+                    if n == "file_rename" || n == "dir_create" || n == "file_delete" || n == "is_dir" { return RTy::Bool; }
+                    if n == "file_size" || n == "file_mtime" { return RTy::I64; }
+                    if n == "proc_run" { return RTy::Named("__Val".into()); }
                     if n == "read_line" { return RTy::Str; }
                     if n == "now" || n == "now_ms" { return RTy::I64; }
                     if n == "file_list" { return RTy::Vec(Box::new(RTy::Str)); }
@@ -2408,9 +3107,22 @@ impl Emitter {
             Expr::Bool(b) => format!("{}", b),
             Expr::Str(s) => format!("{}.to_string()", rust_str_lit(s)),
             Expr::FmtStr(s) => self.fstr(s),
-            Expr::Ident { name, .. } => {
-                let n = self.ident_emit(name);
-                let t = self.var_ty(name);
+            Expr::Ident { name, span } => {
+                let occ = Some(*span);
+                // @global 读位 — 守卫只活在块内的一条 let 语句里。此前 `(*__g_x())` 的临时量存活到
+                // 语句尾, 同语句内再取同一把锁即同线程死锁(`g = f(g)` / `g += 1` / `for r in g.rows { …g… }`)。
+                // 注意必须经 let 语句落地: Rust 规定块尾表达式产生的临时量延长到外围语句结束,
+                // 裸 `{ __g_x().clone() }` 并不能在块尾释放守卫。写位与变异接收者仍走守卫解引用位。
+                if self.is_global_occ(occ, name) {
+                    let g = format!("__g_{}()", esc_name(name));
+                    return match self.var_ty(occ, name) {
+                        RTy::I64 | RTy::F64 | RTy::Bool | RTy::Unit => format!("{{ let __t = *{}; __t }}", g),
+                        RTy::BoxedT(_) => format!("{{ let __t = (*{}).clone(); __t }}", g),
+                        _ => format!("{{ let __t = {}.clone(); __t }}", g),
+                    };
+                }
+                let n = self.ident_emit(occ, name);
+                let t = self.var_ty(occ, name);
                 match t {
                     // 递归指针绑定: 宿主读 = T 值拷贝
                     RTy::BoxedT(_) => format!("(*{}).clone()", n),
@@ -2435,7 +3147,7 @@ impl Emitter {
                 if uniq.len() >= 2 {
                     // 显式构造(元素 .into() 的目标在 vec![..] 内不可推断)
                     let parts: Vec<String> = items.iter().map(|x| {
-                        let es = self.expr(x);
+                        let es = self.owned_expr(x);
                         match self.infer(x) {
                             RTy::I64 => format!("__Val::I({})", es),
                             RTy::F64 => format!("__Val::F({})", es),
@@ -2447,7 +3159,7 @@ impl Emitter {
                     }).collect();
                     return format!("vec![{}]", parts.join(", "));
                 }
-                let parts: Vec<String> = items.iter().map(|x| self.expr(x)).collect();
+                let parts: Vec<String> = items.iter().map(|x| self.owned_expr(x)).collect();
                 format!("vec![{}]", parts.join(", "))
             }
             Expr::StructLit { name, fields } => {
@@ -2455,7 +3167,13 @@ impl Emitter {
                 let mut provided: Vec<String> = Vec::new();
                 for (fn2, fe) in fields {
                     // 值语义: 字段初始化 = 拷贝(防源绑定被 move)
-                    s.push_str(&format!(" {}: {}.clone(),", fn2, self.expr(fe)));
+                    let fe_t = self.infer(fe);
+                    let fe_s = self.expr(fe);
+                    let declared_t = self.structs.get(&name.segments.join("::")).and_then(|fs| fs.iter().find(|(n2, _)| n2 == fn2)).map(|(_, t)| t.clone());
+                    // 字段值入槽换装; 其后仅对尚未拷贝的读位补值语义拷贝(expr 已拷过的不重复)
+                    let fe_s = match declared_t { Some(w) => Self::coerce_dyn(fe, fe_s, &fe_t, &w), None => fe_s };
+                    let fe_s = if self.is_fresh_expr(fe) || fe_s.ends_with(".clone()") { fe_s } else { format!("{}.clone()", fe_s) };
+                    s.push_str(&format!(" {}: {},", fn2, fe_s));
                     provided.push(fn2.clone());
                 }
                 // 宿主语义: 省略字段 = 缺省值(Nil 对应空默认)
@@ -2471,10 +3189,23 @@ impl Emitter {
                 s
             }
             Expr::Unary { op: UnOp::Neg, expr } => {
-                if matches!(self.infer(expr), RTy::F64) { format!("(-{})", self.expr(expr)) }
-                else { format!("__neg({})", self.expr(expr)) }
+                let t = self.infer(expr);
+                if Self::is_dyn_val(&t) {
+                    format!("__val_neg(&{})", self.val_operand(expr, &t))
+                } else if matches!(t, RTy::F64) {
+                    format!("(-{})", self.expr(expr))
+                } else {
+                    format!("__neg({})", self.expr(expr))
+                }
             }
-            Expr::Unary { op: UnOp::Not, expr } => format!("!({})", self.expr(expr)),
+            Expr::Unary { op: UnOp::Not, expr } => {
+                let t = self.infer(expr);
+                if Self::is_dyn_val(&t) {
+                    format!("__val_not(&{})", self.val_operand(expr, &t))
+                } else {
+                    format!("!({})", self.expr(expr))
+                }
+            }
             Expr::Unary { op: UnOp::Ref, expr } => format!("&({})", self.expr(expr)),
             Expr::Unary { op: UnOp::Deref, expr } => format!("*({})", self.expr(expr)),
             Expr::Binary { op, lhs, rhs } => self.binop(op, lhs, rhs),
@@ -2487,6 +3218,12 @@ impl Emitter {
                 }
                 if let RTy::Named(sn) = &bt {
                     if self.structs.contains_key(sn) {
+                        // @global 字段读位 — 一次取锁只克隆该字段
+                        if let Expr::Ident { name, span } = &**base {
+                            if self.is_global_occ(Some(*span), name) {
+                                return format!("{{ let __t = __g_{}().{}.clone(); __t }}", esc_name(name), field);
+                            }
+                        }
                         return format!("{}.{}.clone()", self.expr(base), field);
                     }
                 }
@@ -2816,11 +3553,11 @@ impl Emitter {
                         if bind.is_none() {
                             if let Some(cl) = args.iter().find(|a| matches!(&a.expr, Expr::Closure { .. })) {
                                 if let Expr::Closure { params, body, .. } = &cl.expr {
-                                    let rname = params.first().map(|p| p.name.clone()).unwrap_or_else(|| "__r".into());
+                                    let (rname, rocc) = params.first().map(|p| (p.name.clone(), Some(p.span))).unwrap_or_else(|| ("__r".into(), None));
                                     let vec_expr = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                                     let vt = self.infer(&args[0].expr);
                                     let elem = match &vt { RTy::Vec(el) => (**el).clone(), _ => RTy::Unknown };
-                                    self.set_var(&rname, elem);
+                                    self.set_var(rocc, &rname, elem);
                                     out.push_str(&format!("    for {} in ({}).clone() {{\n", esc_name(&rname), vec_expr));
                                     if let Expr::Block(lb) = &**body {
                                         self.ui_stmts(&lb.stmts, parent, out);
@@ -2913,7 +3650,7 @@ impl Emitter {
         self.ui_n = 0;
         let saved_vars = self.vars.clone();
         self.vars.clear();
-        for (f, t, _) in &fields { self.set_var(f, t.clone()); }
+        for (f, t, _) in &fields { self.set_var(None, f, t.clone()); }
         if let Some(rb) = &u.render {
             let mut body = String::new();
             self.ui_stmts(&rb.stmts, "__ui_root()", &mut body);
@@ -2980,12 +3717,12 @@ impl Emitter {
                 if let Some(f) = sl.pat.ident_name() {
                     let t = self.ty_of_opt(&sl.ty);
                     let t = if matches!(t, RTy::Unknown) { RTy::I64 } else { t };
-                    self.set_var(&f, t.clone());
+                    self.set_var(Self::pat_span(&sl.pat), &f, t.clone());
                     stf.push(f);
                 }
             }
         }
-        for (f, t) in &cb.cap_fields { self.set_var(f, t.clone()); }
+        for (f, t) in &cb.cap_fields { self.set_var(None, f, t.clone()); }
         self.ui_st_fields = stf.clone();
         for f in &stf { s += &format!("    let {} = &mut st.{};\n", esc_name(f), esc_name(f)); }
         s += "    {\n";
@@ -3157,8 +3894,44 @@ impl Emitter {
         }
     }
 
+    /// 条件位: 动态值按宿主真值规则(Bool 取值 / Int 非 0 / 缺失为假, 其余恒真)
+    fn cond(&mut self, e: &Expr) -> String {
+        let t = self.infer(e);
+        let code = self.expr(e);
+        if Self::is_dyn_val(&t) { format!("__val_truthy(&{})", code) } else { code }
+    }
+
+    /// 动态运算的操作数 → `__Val`
+    fn val_operand(&mut self, e: &Expr, ty: &RTy) -> String {
+        let code = self.expr(e);
+        Self::coerce_dyn(e, code, ty, &RTy::Named("__Val".into()))
+    }
+
     fn binop(&mut self, op: &BinOp, lhs: &Expr, rhs: &Expr) -> String {
         let lt = self.infer(lhs);
+        let rt = self.infer(rhs);
+        // 动态值参与的运算: 按宿主动态规则(镜像 interp), 短路语义保持
+        if Self::is_dyn_val(&lt) || Self::is_dyn_val(&rt) {
+            let a = self.val_operand(lhs, &lt);
+            let b = self.val_operand(rhs, &rt);
+            return match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    let k = match op { BinOp::Add => 0, BinOp::Sub => 1, BinOp::Mul => 2, BinOp::Div => 3, _ => 4 };
+                    format!("__val_arith({}, &{}, &{})", k, a, b)
+                }
+                BinOp::Eq => format!("({} == {})", a, b),
+                BinOp::Ne => format!("({} != {})", a, b),
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    let k = match op { BinOp::Lt => 0, BinOp::Le => 1, BinOp::Gt => 2, _ => 3 };
+                    format!("__val_cmp({}, &{}, &{})", k, a, b)
+                }
+                BinOp::And => format!("(if __val_truthy(&{a}) {{ __val_truthy(&{b}) }} else {{ false }})", a = a, b = b),
+                BinOp::Or => format!("(if __val_truthy(&{a}) {{ true }} else {{ __val_truthy(&{b}) }})", a = a, b = b),
+                BinOp::Shl => format!("__shl(__val_int(&{}), __val_int(&{}))", a, b),
+                BinOp::Shr => format!("__shr(__val_int(&{}), __val_int(&{}))", a, b),
+                _ => format!("/* 动态值不支持该运算 */__Val::N"),
+            };
+        }
         match op {
             BinOp::Add if matches!(lt, RTy::Str) => {
                 let a = self.expr(lhs);
@@ -3212,10 +3985,35 @@ impl Emitter {
                     }
                 }
                 let t = self.infer(target);
+                let vt = self.infer(value);
+                // 未注解空容器绑定(登记型 Map(Unknown) / Vec(Unknown))被整体赋值: 绑定型随右值 ——
+                // 与 rustc 对该变量的推断一致; 右值是动态值时按初始容器种类做入槽契约检查。
+                // 预分析判为混装的 Map 不重定型(let 已发 __Map<__Val>): 具体 Map 由 coerce_dyn 换装。
+                let mut slot = t.clone();
+                if let Expr::Ident { name, span } = target {
+                    let is_dyn = self.is_dyn_map_occ(Some(*span));
+                    if let Some(cur) = self.lookup(Some(*span), name) {
+                        let (is_map, is_vec) = (matches!(cur, RTy::Map(_)), matches!(cur, RTy::Vec(_)));
+                        let unconstrained = !is_dyn
+                            && (matches!(&cur, RTy::Map(v) if matches!(**v, RTy::Unknown))
+                            || matches!(&cur, RTy::Vec(v) if matches!(**v, RTy::Unknown)));
+                        let dyn_ct = |map: bool| if map { RTy::Map(Box::new(RTy::Named("__Val".into()))) } else { RTy::Vec(Box::new(RTy::Named("__Val".into()))) };
+                        let new = match (&vt, is_map, is_vec, unconstrained) {
+                            (RTy::Map(_), true, _, true) | (RTy::Vec(_), _, true, true) => Some(vt.clone()),
+                            (d, m, _, true) if Self::is_dyn_val(d) => Some(dyn_ct(m)),
+                            (d, _, v, true) if Self::is_dyn_val(d) => Some(dyn_ct(v)),
+                            _ => None,
+                        };
+                        if let Some(nt) = new {
+                            self.vars.push(Bind { sym: self.facts.sym_at(*span), name: name.clone(), ty: nt.clone() });
+                            slot = nt;
+                        }
+                    }
+                }
                 let vs = {
-                    let vt = self.infer(value);
                     if vt.is_container() && !matches!(vt, RTy::Str) && matches!(value, Expr::Ident { .. }) {
-                        format!("{}.clone()", self.expr(value))
+                        // 容器标识符的 expr() 已含值语义拷贝, 不再叠加
+                        self.expr(value)
                     } else if matches!(value, Expr::Closure { .. }) || self.is_fresh_expr(value) {
                         self.expr(value)
                     } else {
@@ -3223,6 +4021,7 @@ impl Emitter {
                         format!("{}.clone()", self.expr(value))
                     }
                 };
+                let vs = Self::coerce_dyn(value, vs, &vt, &slot);
                 format!("{} = {}", ts, vs)
             }
             AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign | AssignOp::RemAssign => {
@@ -3346,6 +4145,12 @@ impl Emitter {
                     }
                     "json_encode" => {
                         let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let at = args.first().map(|a| self.infer(&a.expr)).unwrap_or(RTy::Unknown);
+                        // 实参一律汇入动态值(具体元素容器换装, 标量 .into())
+                        let a0 = match args.first() {
+                            Some(a) => Self::coerce_dyn(&a.expr, a0, &at, &RTy::Named("__Val".into())),
+                            None => a0,
+                        };
                         return format!("__json_encode_val(&({}).into())", a0);
                     }
                     "json_decode" => {
@@ -3376,6 +4181,37 @@ impl Emitter {
                     "file_exists" => {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__file_exists(&{})", p);
+                    }
+                    "file_rename" => {
+                        let f = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let t = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__file_rename(&{}, &{})", f, t);
+                    }
+                    "dir_create" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__dir_create(&{})", p);
+                    }
+                    "file_delete" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__file_delete(&{})", p);
+                    }
+                    "file_size" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__file_size(&{})", p);
+                    }
+                    "file_mtime" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__file_mtime(&{})", p);
+                    }
+                    "is_dir" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__is_dir(&{})", p);
+                    }
+                    "proc_run" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let a1 = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let a2 = args.get(2).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__proc_run(&{}, &{}, &{})", p, a1, a2);
                     }
                     "read_bytes" => {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
@@ -3438,158 +4274,40 @@ impl Emitter {
             Expr::Path(p) => p.segments.iter().map(|s| esc_name(s)).collect::<Vec<_>>().join("::"),
             other => self.expr(other),
         };
+        // 生效形参型表(实参入槽用; 预分析已为全体函数填好)
+        let want_ps: Vec<RTy> = match callee {
+            Expr::Ident { name, .. } => self.param_ty.get(name).cloned().or_else(|| self.fns.get(name).cloned()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let as_: Vec<String> = args.iter()
-            .map(|a| {
+            .enumerate()
+            .map(|(ai, a)| {
+                // 具名函数作实参: 发射 fn 项; 目标槽位是谎言兜底得出的 Box<dyn Fn> 时装箱
+                if let Expr::Ident { name, span } = &a.expr {
+                    if matches!(self.facts.sym_at(*span).map(|id| self.facts.symbols[id].kind), Some(SymbolKind::Fn)) {
+                        return match want_ps.get(ai) {
+                            Some(RTy::Named(n)) if n.starts_with("Box<dyn Fn") => format!("Box::new({})", esc_name(name)),
+                            _ => esc_name(name),
+                        };
+                    }
+                }
                 let t = self.infer(&a.expr);
                 let base = self.clone_if_container(&a.expr, &t);
                 // 值语义: 实参恒拷贝(闭包传指针, 字面量已自持)
-                if self.is_fresh_expr(&a.expr) {
+                let base = if self.is_fresh_expr(&a.expr) {
                     base
                 } else if base.ends_with(".clone()") {
                     base
                 } else {
                     format!("{}.clone()", base)
+                };
+                match want_ps.get(ai) {
+                    Some(w) => Self::coerce_dyn(&a.expr, base, &t, w),
+                    None => base,
                 }
             })
             .collect();
         format!("{}({})", callee_s, as_.join(", "))
-    }
-
-    // W54-b: Map.set 值类型冲突扫描 — 同一未注解 Map 混装 >=2 种具体类型 -> __Map<__Val>
-    fn scan_map_sets_expr(&mut self, e: &Expr, out: &mut Vec<(String, RTy)>) {
-        let empty: Vec<String> = Vec::new();
-        self.scan_map_sets_expr_with(e, &empty, out);
-    }
-
-    fn scan_map_sets_expr_with(&mut self, e: &Expr, mapnew_lets: &Vec<String>, out: &mut Vec<(String, RTy)>) {
-        match e {
-            Expr::Call { callee, args, .. } => {
-                if let Expr::Field { base, field, .. } = &**callee {
-                    if field == "set" && args.len() == 2 {
-                        // 无条件收集(扫描时 Let 尚未入变量表, 不能靠 infer 判 Map);
-                        // 混装检测按名字聚合, 非容器名的 set 站点不存在于语料
-                        if let Expr::Ident { name, .. } = &**base {
-                            let vt = self.infer(&args[1].expr);
-                            // SD-18: set 值是 Map.new() 变量(扫描期 Unknown)→ 按 Map(Unknown) 记型,
-                            // 使嵌套 map 成员与标量成员可判混装(compiler_service d/argm 形态)
-                            let vt2 = if matches!(vt, RTy::Unknown) {
-                                if let Expr::Ident { name: vn, .. } = &args[1].expr {
-                                    if mapnew_lets.contains(vn) { RTy::Map(Box::new(RTy::Unknown)) } else { vt }
-                                } else {
-                                    vt
-                                }
-                            } else {
-                                vt
-                            };
-                            out.push((name.clone(), vt2));
-                        }
-                    }
-                    self.scan_map_sets_expr_with(base, mapnew_lets, out);
-                }
-                for a in args { self.scan_map_sets_expr_with(&a.expr, mapnew_lets, out); }
-            }
-            Expr::Array(items) => for x in items { self.scan_map_sets_expr_with(x, mapnew_lets, out); },
-            Expr::Unary { expr, .. } => self.scan_map_sets_expr_with(expr, mapnew_lets, out),
-            Expr::Binary { lhs, rhs, .. } => { self.scan_map_sets_expr_with(lhs, mapnew_lets, out); self.scan_map_sets_expr_with(rhs, mapnew_lets, out); }
-            Expr::Assign { target, value, .. } => { self.scan_map_sets_expr_with(target, mapnew_lets, out); self.scan_map_sets_expr_with(value, mapnew_lets, out); }
-            Expr::Index { base, index } => { self.scan_map_sets_expr_with(base, mapnew_lets, out); self.scan_map_sets_expr_with(index, mapnew_lets, out); }
-            Expr::Field { base, .. } => self.scan_map_sets_expr_with(base, mapnew_lets, out),
-            Expr::Try(x) => self.scan_map_sets_expr_with(x, mapnew_lets, out),
-            Expr::Paren(x) => self.scan_map_sets_expr_with(x, mapnew_lets, out),
-            Expr::Block(b) => self.scan_map_sets_block_with(b, mapnew_lets, out),
-            Expr::If(i) => {
-                self.scan_map_sets_expr_with(&i.cond, mapnew_lets, out);
-                self.scan_map_sets_block_with(&i.then_branch, mapnew_lets, out);
-                if let Some(el) = &i.else_branch { self.scan_map_sets_expr_with(el, mapnew_lets, out); }
-            }
-            Expr::Match { scrutinee, arms, .. } => {
-                self.scan_map_sets_expr_with(scrutinee, mapnew_lets, out);
-                for arm in arms { self.scan_map_sets_expr_with(&arm.value, mapnew_lets, out); }
-            }
-            _ => {}
-        }
-    }
-
-    fn scan_map_sets_block(&mut self, b: &Block, out: &mut Vec<(String, RTy)>) {
-        let empty: Vec<String> = Vec::new();
-        self.scan_map_sets_block_with(b, &empty, out);
-    }
-
-    fn scan_map_sets_block_with(&mut self, b: &Block, mapnew_lets: &Vec<String>, out: &mut Vec<(String, RTy)>) {
-        for st in &b.stmts { self.scan_map_sets_stmt_with(st, mapnew_lets, out); }
-        if let Some(t) = &b.tail { self.scan_map_sets_expr_with(t, mapnew_lets, out); }
-    }
-
-    // SD-18: 收集 `let x = Map.new()` 形态的名字(嵌套 map 成员混装判定用)
-    fn scan_mapnew_lets_block(&self, b: &Block, out: &mut Vec<String>) {
-        for st in &b.stmts { self.scan_mapnew_lets_stmt(st, out); }
-        if let Some(t) = &b.tail { self.scan_mapnew_lets_expr(t, out); }
-    }
-
-    fn scan_mapnew_lets_stmt(&self, st: &Stmt, out: &mut Vec<String>) {
-        match st {
-            Stmt::Let(l) => {
-                if let Some(e) = &l.init {
-                    if let Pattern::Ident { name, .. } = &l.pat {
-                        if let Expr::Call { callee, args, .. } = &**e {
-                            if args.is_empty() {
-                                if let Expr::Field { base, field, .. } = &**callee {
-                                    if field == "new" && matches!(&**base, Expr::Ident { name: bn, .. } if bn == "Map") {
-                                        out.push(name.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Stmt::Expr(e) => self.scan_mapnew_lets_expr(e, out),
-            Stmt::If(i) => {
-                self.scan_mapnew_lets_block(&i.then_branch, out);
-                if let Some(el) = &i.else_branch { self.scan_mapnew_lets_expr(el, out); }
-            }
-            Stmt::While { cond, body, .. } => { self.scan_mapnew_lets_expr(cond, out); self.scan_mapnew_lets_block(body, out); }
-            Stmt::For { iter, body, .. } => { self.scan_mapnew_lets_expr(iter, out); self.scan_mapnew_lets_block(body, out); }
-            Stmt::Block(bb) => self.scan_mapnew_lets_block(bb, out),
-            _ => {}
-        }
-    }
-
-    fn scan_mapnew_lets_expr(&self, e: &Expr, out: &mut Vec<String>) {
-        match e {
-            Expr::Block(b) => self.scan_mapnew_lets_block(b, out),
-            Expr::If(i) => {
-                self.scan_mapnew_lets_block(&i.then_branch, out);
-                if let Some(el) = &i.else_branch { self.scan_mapnew_lets_expr(el, out); }
-            }
-            Expr::Match { arms, .. } => {
-                for arm in arms { self.scan_mapnew_lets_expr(&arm.value, out); }
-            }
-            _ => {}
-        }
-    }
-
-    fn scan_map_sets_stmt(&mut self, st: &Stmt, out: &mut Vec<(String, RTy)>) {
-        let empty: Vec<String> = Vec::new();
-        self.scan_map_sets_stmt_with(st, &empty, out);
-    }
-
-    fn scan_map_sets_stmt_with(&mut self, st: &Stmt, mapnew_lets: &Vec<String>, out: &mut Vec<(String, RTy)>) {
-        match st {
-            Stmt::Let(l) => if let Some(e) = &l.init { self.scan_map_sets_expr_with(e, mapnew_lets, out); },
-            Stmt::Expr(e) => self.scan_map_sets_expr_with(e, mapnew_lets, out),
-            Stmt::Return(Some(e)) => self.scan_map_sets_expr_with(e, mapnew_lets, out),
-            Stmt::If(i) => {
-                self.scan_map_sets_expr_with(&i.cond, mapnew_lets, out);
-                self.scan_map_sets_block_with(&i.then_branch, mapnew_lets, out);
-                if let Some(el) = &i.else_branch { self.scan_map_sets_expr_with(el, mapnew_lets, out); }
-            }
-            Stmt::While { cond, body, .. } => { self.scan_map_sets_expr_with(cond, mapnew_lets, out); self.scan_map_sets_block_with(body, mapnew_lets, out); }
-            Stmt::For { iter, body, .. } => { self.scan_map_sets_expr_with(iter, mapnew_lets, out); self.scan_map_sets_block_with(body, mapnew_lets, out); }
-            Stmt::TryCatch(t) => { self.scan_map_sets_block_with(&t.try_block, mapnew_lets, out); self.scan_map_sets_block_with(&t.catch_block, mapnew_lets, out); }
-            Stmt::Block(b) => self.scan_map_sets_block_with(b, mapnew_lets, out),
-            _ => {}
-        }
     }
 
     // 主函数显式返回检测(宿主 CLI: main 有非 Unit 返回值才打印; 裸 return 不算)
@@ -3741,7 +4459,7 @@ impl Emitter {
     // 方法调用 base 不做值语义 clone: 变异方法(push/set/insert...)必须作用于绑定本身
     fn expr_no_clone(&mut self, e: &Expr) -> String {
         match e {
-            Expr::Ident { name, .. } => self.ident_emit(name),
+            Expr::Ident { name, span } => self.ident_emit(Some(*span), name),
             // 赋值目标: 索引/字段访问必须保持裸形式(可赋值位)
             Expr::Index { base, index } => self.index_emit(base, index),
             Expr::Field { base, field, .. } => format!("{}.{}", self.expr_no_clone(base), field),
@@ -3782,20 +4500,19 @@ impl Emitter {
             }
         }
         let bt = self.infer(base);
+        // @global 接收者 — 变异方法须先求值实参再取锁(接收者先求值会持锁求值实参)
+        let glob_base = matches!(base, Expr::Ident { name, span } if self.is_global_occ(Some(*span), name));
         let bs = self.expr_no_clone(base);
         let a0 = args.first().map(|a| self.expr(&a.expr));
         match (&bt, mname) {
             // SD-18: 动态值遍历(宿主 Value 动态 Map/Vec 语义镜像; json_decode 结果链)
             (RTy::Named(n), "get") if n == "__Val" => format!("__val_get(&{}, &{})", bs, a0.unwrap_or_default()),
             (RTy::Named(n), "unwrap_or") if n == "__Val" => {
-                let d = a0.unwrap_or_default();
-                // 缺省实参汇入动态值(Empty Map.new() 的 V 无约束点 → turbofish 钉死)
-                let d2 = if d.contains("__Map::new()") {
-                    d.replace("__Map::new()", "__Val::from(__Map::<__Val>::new())")
-                } else {
-                    format!("__Val::from({})", d)
-                };
-                format!("__val_or_v({}, {})", bs, d2)
+                format!("__val_or_v({}, {})", bs, self.val_default(args))
+            }
+            // 动态载荷上的 unwrap_or: 结果仍是动态值(不按缺省类型收窄; 镜像宿主)
+            (RTy::Opt(inner), "unwrap_or") if Self::is_dyn_val(inner) => {
+                format!("{}.unwrap_or({})", bs, self.val_default(args))
             }
             (RTy::Named(n), "len") if n == "__Val" => format!("__val_len(&{})", bs),
             (_, "len") => match &bt {
@@ -3836,13 +4553,29 @@ impl Emitter {
             (_, "new") => "__Map::new()".into(),
             (RTy::Map(_), "set") => {
                 let k = a0.unwrap_or_default();
-                let v = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
-                let vconv = match &bt { RTy::Map(e2) if Self::is_dyn_val(e2) => format!("({}).into()", v), _ => format!("({}).clone()", v) };
-                format!("{}.insert({}.clone(), {})", bs, k, vconv)
+                let v = args.get(1).map(|a| self.owned_expr(&a.expr)).unwrap_or_default();
+                let vt = args.get(1).map(|a| self.infer(&a.expr)).unwrap_or(RTy::Unknown);
+                let vconv = match (&bt, &vt) {
+                    // 具体元素容器 -> 动态元素容器(From 族仅覆盖标量元素)
+                    (RTy::Map(e2), RTy::Map(inner)) if Self::is_dyn_val(e2) && !matches!(**inner, RTy::Unknown) && !Self::is_dyn_val(inner) => format!("__Val::M(__m_dyn({}))", v),
+                    (RTy::Map(e2), _) if Self::is_dyn_val(e2) => format!("({}).into()", v),
+                    _ => format!("({}).clone()", v),
+                };
+                if glob_base {
+                    format!("{{ let __gk = {}; let __gv = {}; {}.insert(__gk.clone(), __gv) }}", k, vconv, bs)
+                } else {
+                    format!("{}.insert({}.clone(), {})", bs, k, vconv)
+                }
             }
             (RTy::Map(_), "get") => format!("{}.get(&{}).cloned()", bs, a0.unwrap_or_default()),
             (RTy::Map(_), "contains") => format!("{}.contains(&{})", bs, a0.unwrap_or_default()),
-            (RTy::Map(_), "remove") => format!("{}.remove(&{})", bs, a0.unwrap_or_default()),
+            (RTy::Map(_), "remove") => {
+                if glob_base {
+                    format!("{{ let __gk = {}; {}.remove(&__gk) }}", a0.unwrap_or_default(), bs)
+                } else {
+                    format!("{}.remove(&{})", bs, a0.unwrap_or_default())
+                }
+            }
             (RTy::Map(_), "keys") => format!("{}.keys()", bs),
             (RTy::Map(_), "values") => format!("{}.values()", bs),
             (RTy::Str, "trim") => format!("{}.trim().to_string()", bs),
@@ -3939,7 +4672,7 @@ impl Emitter {
     }
 
     fn if_expr(&mut self, i: &IfExpr) -> String {
-        let mut out = format!("if {} {{ ", self.expr(&i.cond));
+        let mut out = format!("if {} {{ ", self.cond(&i.cond));
         for st in &i.then_branch.stmts {
             out.push_str(&self.stmt(st, 0));
             out.push(' ');
@@ -4069,8 +4802,8 @@ impl Emitter {
     // 模式绑定的类型注册: 让臂体内的绑定拥有正确推断类型
     fn register_pattern_binds(&mut self, p: &Pattern, scrutinee_ty: &RTy) {
         match p {
-            Pattern::Ident { name, .. } => {
-                if name != "_" { self.set_var(name, scrutinee_ty.clone()); }
+            Pattern::Ident { name, span } => {
+                if name != "_" { self.set_var(Some(*span), name, scrutinee_ty.clone()); }
             }
             Pattern::Variant { name, fields } => {
                 // std 容器变体
@@ -4261,8 +4994,15 @@ fn binop_str(op: &BinOp) -> &'static str {
     }
 }
 
-// 自由包装器:main.rs 的 rust 子命令入口(与同名方法共存,命名空间不同)
+/// 发射入口(无门禁上下文: 单元测试 / 库调用)—— 自行 resolve 取词法事实
 pub fn emit_program(p: &Program) -> String {
-    let mut e = Emitter::new();
+    emit_program_with(p, LexFacts::resolve(p), "")
+}
+
+/// 发射入口(门禁上下文): 复用门禁已算好的符号表与 Resolution, 不重算。
+/// src_path 仅用于编译型测试入口的标题行(与宿主 `aine test` 同参数)。
+pub fn emit_program_with(p: &Program, facts: LexFacts, src_path: &str) -> String {
+    let mut e = Emitter::new(facts);
+    e.src_path = src_path.to_string();
     e.emit_program(p)
 }

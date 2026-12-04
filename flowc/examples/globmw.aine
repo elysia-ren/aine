@@ -1,0 +1,49 @@
+// globmw —— SD-19 @global 读改写差分语料(D16 与宿主字节一致)
+// 覆盖: g = f(g) / g += 1 / 结构体全局的函数回写 / 循环内读全局集合并回写另一全局 /
+//       全局 Map 以自身取值为新值 set(接收者持锁求值实参的形态)。
+// 背景: D16 此前对 @global 读位发射 `(*__g_x())`, 互斥守卫临时量存活到语句尾,
+//       同一语句内再取同一把锁即同线程死锁(`g = f(g)` / `g += 1` / `for r in g.rows { …g… }`)。
+struct Rec {
+    name: String
+    count: i32
+}
+
+@global var g_n: i32 = 0
+@global var g_rec: Rec = Rec { name: "a", count: 0 }
+@global var g_rows: Vec<String> = ["x", "y"]
+@global var g_map: Map = Map.new()
+
+fn inc(n: i32) -> i32 {
+    return n + 1
+}
+
+fn bump(r: Rec) -> Rec {
+    var r2 = r
+    r2.count = r.count + 10
+    return r2
+}
+
+fn main() {
+    // g = f(g): 右值读全局, 左值再写回同一全局
+    g_n = inc(g_n)
+    print(g_n)
+    g_n += 1
+    print(g_n)
+    // 结构体全局: 整体读 → 函数 → 整体回写; 再读其字段
+    g_rec = bump(g_rec)
+    print(g_rec.name + ":" + f"{g_rec.count}")
+    // 循环内: 条件/下标读全局集合, 体内回写另一全局
+    var i = 0
+    while i < g_rows.len() {
+        print(g_rows[i])
+        g_n += 1
+        i += 1
+    }
+    print(g_n)
+    // 全局 Map 以自身取值为新值
+    g_map.set("n", g_map.get("n").unwrap_or(0) + 1)
+    g_map.set("tag", "t")
+    print(g_map.get("n").unwrap_or(0))
+    print(g_map.get("tag").unwrap_or("?"))
+    return 0
+}

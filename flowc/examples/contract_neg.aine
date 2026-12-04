@@ -1,0 +1,23 @@
+// 审计探针自检: 三种边界各放一处动态值违约
+fn get_i(m: Map) -> i64 {
+    return m.get("k").unwrap_or(0)
+}
+
+fn take(s: String) -> i64 {
+    return s.len()
+}
+
+fn main() {
+    var a = Map.new()
+    a.set("k", 2.5)
+    // let 注解槽位: Float 进 String
+    let x: String = a.get("k").unwrap_or("")
+    // 形参注解槽位: Float 进 String
+    let n = take(a.get("k").unwrap_or(""))
+    // 返回注解槽位: Float 进 i64
+    let r = get_i(a)
+    print(r)
+    // 合规对照: 不应命中
+    let ok: i64 = a.get("missing").unwrap_or(7)
+    print(ok)
+}

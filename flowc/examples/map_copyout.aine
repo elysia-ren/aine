@@ -1,0 +1,14 @@
+// 拷出模式重定型后, 再做一次异型 set(宿主动态合法)
+fn src() -> Map<String, i64> {
+    var m = Map.new()
+    m.set("a", 1)
+    return m
+}
+
+fn main() {
+    var m = Map.new()
+    m = src()
+    m.set("b", "str")
+    print(m.get("a").unwrap_or(0))
+    print(m.get("b").unwrap_or("?"))
+}
