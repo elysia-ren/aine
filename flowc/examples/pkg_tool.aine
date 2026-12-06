@@ -123,12 +123,12 @@ struct VarInfo {
     types: Vec<String>
 }
 
-module altype;
-module allex;
-module alparse;
-module alstr;
-module alcollect;
-module alee;
+mod altype;
+mod allex;
+mod alparse;
+mod alstr;
+mod alcollect;
+mod alee;
 // aine_pkg 最小版：解析 aine.toml → 构建入口程序 → 运行验证
 struct Pkg {
     name: String

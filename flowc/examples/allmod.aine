@@ -1,9 +1,9 @@
 // 标准库全家桶:io + collections + time + path + json + al_strcat_own 系
-module io;
-module collections;
-module time;
-module path;
-module json;
+mod io;
+mod collections;
+mod time;
+mod path;
+mod json;
 
 fn main() {
     print(f"{now_secs()}")

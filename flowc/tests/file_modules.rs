@@ -40,7 +40,7 @@ fn file_module_inline_and_run() {
 
 #[test]
 fn missing_module_file_errors() {
-    let src = "module nosuch;\nfn main() {}\n";
+    let src = "mod nosuch;\nfn main() {}\n";
     let parsed = Parser::new(&Lexer::new(src).lex().tokens, "t.aine").parse_program();
     let mut program = parsed.program.unwrap();
     let err = aine::resolve_file_modules(&mut program, &std::env::temp_dir()).unwrap_err();
@@ -51,9 +51,9 @@ fn missing_module_file_errors() {
 fn module_cycle_detected() {
     let dir = std::env::temp_dir().join("aine_modcycle_test");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("a.aine"), "module b;\nfn main() {}\n").unwrap();
-    std::fs::write(dir.join("b.aine"), "module a;\n").unwrap();
-    let parsed = Parser::new(&Lexer::new("module a;\nfn main() {}\n").lex().tokens, "root.aine").parse_program();
+    std::fs::write(dir.join("a.aine"), "mod b;\nfn main() {}\n").unwrap();
+    std::fs::write(dir.join("b.aine"), "mod a;\n").unwrap();
+    let parsed = Parser::new(&Lexer::new("mod a;\nfn main() {}\n").lex().tokens, "root.aine").parse_program();
     let mut program = parsed.program.unwrap();
     let err = aine::resolve_file_modules(&mut program, &dir).unwrap_err();
     assert!(err.contains("环路") || err.contains("重复加载"), "err: {err}");

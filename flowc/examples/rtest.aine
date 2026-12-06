@@ -1,5 +1,5 @@
 // rtest.aine — S0.6 验收: round-trip (zh→canonical→zh) + canonical 归一输出
-module alrender;
+mod alrender;
 
 fn main() -> Result<(), String> {
     let zh = read_file("examples/zh_demo.aine")

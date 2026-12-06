@@ -4,8 +4,8 @@
 // 契约: `mod name;` 文本级载入（同目录 → stdlib/ 搜索路径）、
 // 项以原名进入全局命名空间（扁平注册）、跨模块调用透明。
 
-module confmod_helper;
-module collections;
+mod confmod_helper;
+mod collections;
 
 fn expect(cond: bool, msg: String) -> Result<i32, String> {
     if cond {

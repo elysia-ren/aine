@@ -1,5 +1,5 @@
 // collections 扩充端到端
-module collections;
+mod collections;
 
 fn main() {
     let v = [5, 3, 8, 1, 9, 2]

@@ -12,7 +12,7 @@
 //! Known limitation: comments are not preserved (AST does not carry them).
 //! Round-trip guarantee: format(x) re-parses with 0 errors and is idempotent.
 
-use crate::ast::{self, Expr, Item, Pattern, Stmt, Type};
+use crate::ast::{self, Expr, FnSig, Item, Pattern, Stmt, Type};
 
 /// Operator precedence levels (must match parser.rs binding powers).
 const P_ASSIGN: u8 = 1;
@@ -212,9 +212,42 @@ impl Formatter {
 
     // ---- items ----
 
+    fn fmt_sig(&mut self, sig: &FnSig) {
+        self.out.push_str("fn ");
+        self.out.push_str(&sig.name);
+        if !sig.generics.is_empty() {
+            self.out.push('<');
+            self.out.push_str(&sig.generics.join(", "));
+            self.out.push('>');
+        }
+        self.out.push('(');
+        let parts: Vec<String> = sig
+            .params
+            .iter()
+            .map(|p| {
+                let mut s = String::new();
+                if p.is_move {
+                    s.push_str("move ");
+                }
+                s.push_str(&p.name);
+                if let Some(t) = &p.ty {
+                    s.push_str(": ");
+                    s.push_str(&self.type_str(t));
+                }
+                s
+            })
+            .collect();
+        self.out.push_str(&parts.join(", "));
+        self.out.push(')');
+        if let Some(r) = &sig.ret {
+            self.out.push_str(" -> ");
+            self.fmt_type(r);
+        }
+    }
+
     fn fmt_item(&mut self, item: &Item) {
         match item {
-            Item::Import(i) => self.out.push_str(&format!("import {}", i.segments.join("::"))),
+            Item::Import(i) => self.out.push_str(&format!("use {}", i.segments.join("::"))),
             Item::Struct(s) => {
                 self.out.push_str("struct ");
                 self.out.push_str(&s.name);
@@ -386,11 +419,51 @@ impl Formatter {
             Item::Trait(t) => {
                 self.out.push_str("trait ");
                 self.out.push_str(&t.name);
-                self.out.push(' ');
-                self.out.push_str("{ }");
+                if !t.generics.is_empty() {
+                    self.out.push('<');
+                    self.out.push_str(&t.generics.join(", "));
+                    self.out.push('>');
+                }
+                if t.methods.is_empty() {
+                    self.out.push_str(" { }");
+                } else {
+                    self.out.push_str(" {");
+                    self.push();
+                    for m in &t.methods {
+                        self.line();
+                        self.fmt_sig(m);
+                    }
+                    self.pop();
+                    self.line();
+                    self.out.push('}');
+                }
             }
-            Item::Impl(_) | Item::ExternBlock(_) => {
-                self.out.push_str("// (unsupported item omitted)");
+            Item::Impl(im) => {
+                self.out.push_str("impl ");
+                match &im.trait_path {
+                    Some(tp) => {
+                        self.out.push_str(&tp.segments.join("::"));
+                        self.out.push_str(": ");
+                        self.fmt_type(&im.self_ty);
+                    }
+                    None => self.fmt_type(&im.self_ty),
+                }
+                if im.items.is_empty() {
+                    self.out.push_str(" { }");
+                } else {
+                    self.out.push_str(" {");
+                    self.push();
+                    for it in &im.items {
+                        self.line();
+                        self.fmt_item(it);
+                    }
+                    self.pop();
+                    self.line();
+                    self.out.push('}');
+                }
+            }
+            Item::ExternBlock(_) => {
+                self.out.push_str("// (extern block: 格式化器尚未支持，内容保留在源码中)");
             }
         }
     }

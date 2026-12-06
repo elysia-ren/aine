@@ -123,14 +123,14 @@ struct VarInfo {
     types: Vec<String>
 }
 
-module altype;
-module altypeck;
-module alvalueal;
-module allex;
-module alparse;
-module alstr;
-module alcollect;
-module alee;
+mod altype;
+mod altypeck;
+mod alvalueal;
+mod allex;
+mod alparse;
+mod alstr;
+mod alcollect;
+mod alee;
 fn main() -> Result<(), String> {
     let src24 = "fn helper() -> String {\n    return \"abc\"\n}\nfn main() {\n    let s = helper()\n    print(s)\n    var v: Vec<i32> = []\n    print(f\"{v.len()}\")\n    let p = \"abcdef\"\n    print(f\"{p[4..p.len()]}\")\n}"
     let p24 = parse_program(tokenize(src24))?

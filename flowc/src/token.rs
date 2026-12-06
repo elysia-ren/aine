@@ -1,11 +1,22 @@
 //! Token definitions for the Aine language.
 //!
-//! Follows the Aine language design (V5.8) core keyword list (design doc s54):
-//! fn let mut const / if else for in while return break continue match /
-//! struct enum type trait impl where / pub use mod / move / unsafe extern /
-//! try catch / ui render. Plus: go (for go{} / go!{}), defer, import
-//! (used in the canonical example, design doc s69), @state/@global decorators,
-//! #[...] attributes, f"..." format strings, and the '?' try operator.
+//! 34 个关键字（SD-25 定，拼写以此为准）:
+//!
+//!   fn let var mut const
+//!   if else for in while return break continue match
+//!   struct enum type trait impl where
+//!   mod pub use
+//!   move unsafe extern
+//!   try catch
+//!   ui render
+//!   go defer
+//!   true false
+//!
+//! 非关键字语法: @state/@global 装饰器、#[...] 属性、f"..." 格式串、'?' 运算符。
+//! 类型转换走 to_i32()/to_f64()，没有 `as`。
+//!
+//! 这批拼写曾有一轮无裁决、无记账的漂移（trait/impl/pub/use/mod 改成
+//! interface/implement/export/import/module），已按 SD-25 回退。
 
 use std::fmt;
 
@@ -38,9 +49,10 @@ impl fmt::Display for Loc {
 /// Token kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenKind {
-    // ---- keywords (design doc s54) ----
+    // ---- keywords (SD-25 定，顺序即文档顺序) ----
     KwFn,
     KwLet,
+    KwVar,
     KwMut,
     KwConst,
     KwIf,
@@ -58,13 +70,9 @@ pub enum TokenKind {
     KwTrait,
     KwImpl,
     KwWhere,
+    KwMod,
     KwPub,
     KwUse,
-    KwMod,
-    KwModule,
-    KwExport,
-    KwVar,
-    KwImport,
     KwMove,
     KwUnsafe,
     KwExtern,
@@ -141,6 +149,7 @@ impl TokenKind {
         match self {
             KwFn => "keyword 'fn'",
             KwLet => "keyword 'let'",
+            KwVar => "keyword 'var'",
             KwMut => "keyword 'mut'",
             KwConst => "keyword 'const'",
             KwIf => "keyword 'if'",
@@ -158,13 +167,9 @@ impl TokenKind {
             KwTrait => "keyword 'trait'",
             KwImpl => "keyword 'impl'",
             KwWhere => "keyword 'where'",
+            KwMod => "keyword 'mod'",
             KwPub => "keyword 'pub'",
             KwUse => "keyword 'use'",
-            KwModule => "module",
-            KwExport => "export",
-            KwVar => "var",
-            KwMod => "keyword 'mod'",
-            KwImport => "keyword 'import'",
             KwMove => "keyword 'move'",
             KwUnsafe => "keyword 'unsafe'",
             KwExtern => "keyword 'extern'",
@@ -276,15 +281,15 @@ pub fn keyword_from_ident(ident: &str) -> Option<TokenKind> {
         "struct" => KwStruct,
         "enum" => KwEnum,
         "type" => KwType,
-        "interface" => KwTrait,
-        "implement" => KwImpl,
+        "trait" => KwTrait,
+        "impl" => KwImpl,
         "where" => KwWhere,
 
 
-        "module" => KwModule,
+        "mod" => KwMod,
         "var" => KwVar,
-        "export" => KwExport,
-        "import" => KwImport,
+        "pub" => KwPub,
+        "use" => KwUse,
         "move" => KwMove,
         "unsafe" => KwUnsafe,
         "extern" => KwExtern,
@@ -308,8 +313,8 @@ mod tests {
     fn keyword_table_covers_core_syntax() {
         for k in [
             "fn", "let", "mut", "const", "if", "else", "for", "in", "while", "return",
-            "break", "continue", "match", "struct", "enum", "type", "interface", "implement",
-            "where", "export", "import", "module", "var", "move", "unsafe", "extern", "try", "catch",
+            "break", "continue", "match", "struct", "enum", "type", "trait", "impl",
+            "where", "pub", "use", "mod", "var", "move", "unsafe", "extern", "try", "catch",
             "ui", "render", "go", "defer", "true", "false",
         ] {
             assert!(keyword_from_ident(k).is_some(), "missing keyword {k}");

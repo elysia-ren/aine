@@ -1,4 +1,4 @@
-module time;
+mod time;
 // localtime —— 本地时区字段 + stdlib/time 的格式化
 // 取 UTC 正午(43200)使日期在 ±12h 时区下仍是同一天, 避免语料绑死时区。
 fn main() {

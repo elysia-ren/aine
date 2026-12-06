@@ -1,5 +1,5 @@
-module time;
-module path;
+mod time;
+mod path;
 
 fn main() {
     let start = now_secs()

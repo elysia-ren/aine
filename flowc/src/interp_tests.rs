@@ -252,28 +252,28 @@ mod tests {
 
     #[test]
     fn impl_methods_with_self() {
-        let src = "struct Counter {\n    count: i32\n}\nimplement Counter {\n    fn incr(self: Counter, by: i32) -> Counter {\n        let c = self.count + by\n        return Counter { count: c }\n    }\n    fn value(self: Counter) -> i32 {\n        return self.count\n    }\n}\nfn main() {\n    var c = Counter { count: 0 }\n    c = c.incr(5)\n    c = c.incr(3)\n    print(c.value())\n}";
+        let src = "struct Counter {\n    count: i32\n}\nimpl Counter {\n    fn incr(self: Counter, by: i32) -> Counter {\n        let c = self.count + by\n        return Counter { count: c }\n    }\n    fn value(self: Counter) -> i32 {\n        return self.count\n    }\n}\nfn main() {\n    var c = Counter { count: 0 }\n    c = c.incr(5)\n    c = c.incr(3)\n    print(c.value())\n}";
         let out = run_ok(src);
         assert_eq!(out, "8\n");
     }
 
     #[test]
     fn impl_method_field_interpolation() {
-        let src = "struct User {\n    name: String\n}\nimplement User {\n    fn greet(self: User) -> String {\n        return f\"hello {self.name}\"\n    }\n}\nfn main() {\n    let u = User { name: \"Aine\" }\n    print(u.greet())\n}";
+        let src = "struct User {\n    name: String\n}\nimpl User {\n    fn greet(self: User) -> String {\n        return f\"hello {self.name}\"\n    }\n}\nfn main() {\n    let u = User { name: \"Aine\" }\n    print(u.greet())\n}";
         let out = run_ok(src);
         assert_eq!(out, "hello Aine\n");
     }
 
     #[test]
     fn module_items_flat_registered() {
-        let src = "module math {\n    fn square(x: i32) -> i32 {\n        return x * x\n    }\n}\nfn main() {\n    print(square(4))\n}";
+        let src = "mod math {\n    fn square(x: i32) -> i32 {\n        return x * x\n    }\n}\nfn main() {\n    print(square(4))\n}";
         let out = run_ok(src);
         assert_eq!(out, "16\n");
     }
 
     #[test]
     fn qualified_struct_literal_parses() {
-        let src = "module g {\n    struct P {\n        x: i32\n    }\n}\nfn main() {\n    let p = g.P { x: 7 }\n    print(p.x)\n}";
+        let src = "mod g {\n    struct P {\n        x: i32\n    }\n}\nfn main() {\n    let p = g.P { x: 7 }\n    print(p.x)\n}";
         let out = run_ok(src);
         assert_eq!(out, "7\n");
     }

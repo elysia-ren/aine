@@ -1,7 +1,7 @@
 // 标准库端到端：mod 搜索路径（同目录 -> stdlib/）
-module math;
-module strutil;
-module collections;
+mod math;
+mod strutil;
+mod collections;
 
 fn main() {
     print(f"gcd(48,36)={gcd(48, 36)}")

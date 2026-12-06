@@ -1,5 +1,5 @@
 // std/io 端到端：write/append/exists/read 往返
-module io;
+mod io;
 
 fn main() {
     let path = "io_test_tmp.txt"

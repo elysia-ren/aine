@@ -14,36 +14,47 @@ pub fn profile(idx: usize) -> Profile {
     let idx = idx.min(5);
     match idx {
         0 => Profile { code: "zh-CN", words: &[
-            ("让", "let"), ("函数", "fn"), ("返回", "return"), ("如果", "if"), ("否则", "else"),
-            ("循环", "while"), ("遍历", "for"), ("于", "in"), ("匹配", "match"),
-            ("中断", "break"), ("继续", "continue"), ("结构", "struct"), ("枚举", "enum"),
-            ("模块", "module"), ("导入", "import"), ("实现", "impl"), ("公开", "pub"), ("作为", "as"),
+            ("函数", "fn"), ("让", "let"), ("变量", "var"), ("可变", "mut"), ("常量", "const"),
+            ("如果", "if"), ("否则", "else"), ("遍历", "for"), ("于", "in"), ("循环", "while"),
+            ("返回", "return"), ("中断", "break"), ("继续", "continue"), ("匹配", "match"),
+            ("结构", "struct"), ("枚举", "enum"), ("类型", "type"), ("接口", "trait"),
+            ("实现", "impl"), ("其中", "where"),
+            ("模块", "mod"), ("导出", "pub"), ("导入", "use"), ("移动", "move"),
+            ("不安全", "unsafe"), ("外部", "extern"), ("尝试", "try"), ("捕获", "catch"),
+            ("界面", "ui"), ("渲染", "render"), ("并发", "go"), ("延迟", "defer"),
             ("真", "true"), ("假", "false"), ("打印", "print"),
         ]},
         1 => Profile { code: "en", words: &[] },
         2 => Profile { code: "ja", words: &[
             ("関数", "fn"), ("もし", "if"), ("それ以外", "else"), ("繰り返し", "while"),
             ("各", "for"), ("内", "in"), ("返す", "return"), ("真", "true"), ("偽", "false"),
-            ("構造", "struct"), ("列挙", "enum"), ("輸入", "import"), ("使う", "use"), ("表示", "print"),
-            ("中断", "break"), ("継続", "continue"), ("マッチ", "match"),
+            ("構造", "struct"), ("列挙", "enum"), ("型", "type"), ("インターフェース", "trait"),
+            ("実装", "impl"), ("モジュール", "mod"), ("公開", "pub"), ("輸入", "use"),
+            ("表示", "print"), ("中断", "break"), ("継続", "continue"), ("マッチ", "match"),
         ]},
         3 => Profile { code: "de", words: &[
             ("Funktion", "fn"), ("wenn", "if"), ("sonst", "else"), ("solange", "while"),
             ("für", "for"), ("in", "in"), ("zurück", "return"), ("wahr", "true"), ("falsch", "false"),
-            ("Struktur", "struct"), ("Aufzählung", "enum"), ("importieren", "import"), ("benutzen", "use"), ("drucken", "print"),
+            ("Struktur", "struct"), ("Aufzählung", "enum"), ("Typ", "type"), ("Schnittstelle", "trait"),
+            ("implementieren", "impl"), ("Modul", "mod"), ("exportieren", "pub"),
+            ("importieren", "use"), ("drucken", "print"),
             ("abbrechen", "break"), ("weiter", "continue"), ("Muster", "match"),
         ]},
         4 => Profile { code: "fr", words: &[
             ("fonction", "fn"), ("si", "if"), ("sinon", "else"), ("tantque", "while"),
             ("pour", "for"), ("dans", "in"), ("renvoyer", "return"), ("vrai", "true"), ("faux", "false"),
-            ("structure", "struct"), ("énum", "enum"), ("importer", "import"), ("utiliser", "use"), ("afficher", "print"),
+            ("structure", "struct"), ("énum", "enum"), ("type", "type"), ("interface", "trait"),
+            ("implémenter", "impl"), ("module", "mod"), ("exporter", "pub"),
+            ("importer", "use"), ("afficher", "print"),
             ("interrompre", "break"), ("poursuivre", "continue"), ("motif", "match"),
         ]},
         _ => Profile { code: "ru", words: &[
             ("функция", "fn"), ("если", "if"), ("иначе", "else"), ("пока", "while"),
             ("для", "for"), ("в", "in"), ("вернуть", "return"), ("истина", "true"), ("ложь", "false"),
-            ("структура", "struct"), ("перечисление", "enum"), ("импорт", "import"), ("использовать", "use"),
-            ("печать", "print"), ("прервать", "break"), ("продолжить", "continue"), ("образец", "match"),
+            ("структура", "struct"), ("перечисление", "enum"), ("тип", "type"), ("интерфейс", "trait"),
+            ("реализовать", "impl"), ("модуль", "mod"), ("экспорт", "pub"),
+            ("импорт", "use"), ("печать", "print"),
+            ("прервать", "break"), ("продолжить", "continue"), ("образец", "match"),
         ]},
     }
 }
@@ -129,4 +140,37 @@ pub fn surface_to_canonical(text: &str, idx: usize) -> String { transform(text, 
 pub fn lang_has_word(idx: usize, w: &str) -> bool {
     if idx == 1 || idx >= 6 { return false; }
     profile(idx).words.iter().any(|(from, _)| *from == w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 门禁：veil 的 canonical 列必须是词法里真实存在的词，
+    /// 否则表面语言渲染出的源码编译器读不懂（多语言等于断了）。
+    #[test]
+    fn canonical_column_only_contains_real_words() {
+        // print 是内建函数名，不是关键字，但表面语言要翻译它。
+        const NON_KEYWORD: [&str; 1] = ["print"];
+        for idx in 0..6 {
+            for (surface, canonical) in profile(idx).words.iter() {
+                let ok = crate::token::keyword_from_ident(canonical).is_some()
+                    || NON_KEYWORD.contains(canonical);
+                assert!(ok, "profile {} 的 `{}` 映到了不存在的词 `{}`", idx, surface, canonical);
+            }
+        }
+    }
+
+    /// 门禁：每条映射双向可用（表面→canonical→表面 回到原词）。
+    #[test]
+    fn surface_round_trip_for_every_word() {
+        for idx in [0usize, 2, 3, 4, 5] {
+            for (surface, canonical) in profile(idx).words.iter() {
+                let canon = surface_to_canonical(surface, idx);
+                assert_eq!(&canon, canonical, "profile {} `{}` 未转成 canonical", idx, surface);
+                let back = render_to(canonical, idx);
+                assert_eq!(&back, surface, "profile {} `{}` 未能渲染回表面词", idx, canonical);
+            }
+        }
+    }
 }

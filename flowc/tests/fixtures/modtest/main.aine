@@ -1,6 +1,6 @@
 // 文件模块测试：module strutil; → 读入 strutil.aine（扁平注册）
-module strutil;
-import strutil
+mod strutil;
+use strutil
 
 fn main() {
     let s = shout("aine")

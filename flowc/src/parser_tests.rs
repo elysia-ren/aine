@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn parses_imports_and_global() {
-        let p = parse_ok("import sqlite\n@global\nvar settings: Config = default()");
+        let p = parse_ok("use sqlite\n@global\nvar settings: Config = default()");
         assert_eq!(p.items.len(), 2);
         assert!(matches!(p.items[0], Item::Import(_)));
         assert!(matches!(p.items[1], Item::GlobalState(_)));

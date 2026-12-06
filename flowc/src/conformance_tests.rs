@@ -356,7 +356,7 @@ fn main() {
         std::fs::write(base.join("src/core.aine"), "fn cval() -> i32 { return 11 }
 ").unwrap();
         let entry = base.join("tests/t.aine");
-        std::fs::write(&entry, "module ../src/core;
+        std::fs::write(&entry, "mod ../src/core;
 fn main() { print(cval()) }
 ").unwrap();
         let merged = crate::read_source_with_modules(&entry).expect("跨目录 module 应能内联");

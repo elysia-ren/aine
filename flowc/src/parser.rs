@@ -179,12 +179,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwType
                 | TokenKind::KwTrait
                 | TokenKind::KwImpl
-                | TokenKind::KwMod
-                | TokenKind::KwImport
                 | TokenKind::KwUse
                 | TokenKind::KwUi
                 | TokenKind::At
-                | TokenKind::KwPub
                 | TokenKind::KwUnsafe
                 | TokenKind::KwExtern => return,
                 _ => {
@@ -233,7 +230,7 @@ impl<'a> Parser<'a> {
             self.kind(),
             Ident | KwFn | KwLet | KwMut | KwConst | KwIf | KwElse | KwFor | KwIn | KwWhile
                 | KwReturn | KwBreak | KwContinue | KwMatch | KwStruct | KwEnum | KwType
-                | KwTrait | KwImpl | KwWhere | KwPub | KwUse | KwMod | KwImport | KwMove
+                | KwTrait | KwImpl | KwWhere | KwUse | KwMove
                 | KwUnsafe | KwExtern | KwTry | KwCatch | KwUi | KwRender | KwGo | KwDefer
                 | KwTrue | KwFalse
         )
@@ -265,7 +262,7 @@ impl<'a> Parser<'a> {
         let mut abi: Option<String> = None;
 
         loop {
-            if self.at(KwPub) || self.at(KwExport) {
+            if self.at(KwPub) {
                 self.advance();
                 is_pub = true;
             } else if self.at(KwUnsafe) {
@@ -286,13 +283,13 @@ impl<'a> Parser<'a> {
         }
 
         match self.kind() {
-            KwImport => Some(Item::Import(self.parse_import(start))),
+            KwUse => Some(Item::Import(self.parse_import(start))),
             KwStruct => Some(Item::Struct(self.parse_struct(start, &attributes))),
             KwEnum => Some(Item::Enum(self.parse_enum(start))),
             KwType => Some(Item::TypeAlias(self.parse_type_alias(start))),
             KwTrait => Some(Item::Trait(self.parse_trait(start))),
             KwImpl => Some(Item::Impl(self.parse_impl(start))),
-            KwModule => Some(Item::Mod(self.parse_mod(start))),
+            KwMod => Some(Item::Mod(self.parse_mod(start))),
             KwFn => Some(Item::Fn(self.parse_fn(start, is_pub, is_unsafe, is_extern, abi, &attributes))),
             KwUi => Some(Item::Ui(self.parse_ui(start))),
             At => {
@@ -522,10 +519,11 @@ impl<'a> Parser<'a> {
 
     fn parse_impl(&mut self, start: usize) -> ImplBlock {
         self.advance(); // impl
-        //   impl Trait for Type { }    — trait impl
+        //   impl Trait: Type { }       — trait impl (SD-25: 用 ':' 取代 'for',
+        //                                'for' 一词只保留循环语义, 跨语言映射才可逆)
         //   impl Type { }              — inherent impl
         let first = self.parse_path();
-        let (trait_path, self_ty) = if self.at(TokenKind::KwFor) {
+        let (trait_path, self_ty) = if self.at(TokenKind::Colon) {
             self.advance();
             let st = self.parse_type().unwrap_or(Type::Infer);
             (Some(first), st)
@@ -1389,7 +1387,7 @@ impl<'a> Parser<'a> {
         matches!(
             k,
             Ident | KwFn | KwLet | KwMut | KwType | KwIf | KwElse | KwFor | KwIn | KwMatch
-                | KwStruct | KwEnum | KwTrait | KwImpl | KwPub | KwUse | KwMod | KwImport
+                | KwStruct | KwEnum | KwTrait | KwImpl | KwUse
                 | KwMove | KwTry | KwCatch | KwUi | KwRender | KwGo | KwDefer | KwTrue | KwFalse
         )
     }

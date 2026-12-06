@@ -2,8 +2,8 @@
 // 来源: 《Aine 语言完整设计方案定稿版》§69
 // 本文件用于验证词法分析（lexer）对完整应用代码的覆盖。
 
-import sqlite
-import ui
+use sqlite
+use ui
 
 struct Record {
     id: i32
