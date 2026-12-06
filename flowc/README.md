@@ -28,7 +28,7 @@ cargo build --release          # 构建宿主
 
 ```bash
 cargo test --release                       # 189 项(含负向集 + 发射冒烟)
-python conformance/rust_diff.py            # 差分:宿主 vs D16 字节一致(当前 81 过 / 0 败)
+python conformance/rust_diff.py            # 差分:宿主 vs D16 字节一致(当前 86 过 / 0 败)
 bash conformance/parse_diff.sh             # 双解析器 AST 一致(13/13)
 aine run examples/transpiler.aine          # 自举编译器自测(32 案)
 ```

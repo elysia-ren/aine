@@ -15,6 +15,9 @@
 | write_file | ✓(Bool) | ✓ | ✓ | — | 已有 |
 | append_file | ✓(Bool) | ✗ | ✓ | — | 宿主有/alinterp 缺 |
 | file_exists | ✓ | ✓ | ✓ | — | 已有 |
+| file_rename_noreplace(from, to) -> Bool | ✓ | ✗ | ✓ | — | 已有(2026-12-06): Windows MoveFileExW+MOVEFILE_FAIL_IF_EXISTS 原子判定, 目标存在即 false |
+| read_bytes(path[, max_len]) -> Vec<i64> | ✓(可限长) | ✗ | ✓ | — | 已有(2026-12-06 加 max_len) |
+| exit(code) -> never | ✓(进程退出码) | ✗ | ✓ | — | 已有(2026-12-06) |
 | file_rename(from, to) -> Bool | ✓ | ✗ | ✓ | — | 已有(2026-12-05 入规格,语料 fileops) |
 | dir_create(path) -> Bool(含父级) | ✓ | ✗ | ✓ | — | 已有(同上) |
 | file_delete(path) -> Bool | ✓ | ✗ | ✓ | — | 已有(同上) |
@@ -36,6 +39,8 @@
 | rt_window/rt_panel/rt_text/rt_button/rt_list/rt_set_comp_text/rt_run | 发射器生成 | 报"仅原生" | ✓ | ✓ | 已实现(S1e 自绘) |
 
 注:Cargo.toml 零第三方依赖;json/http 手写实现(std::net)。
+
+**`Vec.sort()` 序(SD-20)**:数值按值序(Int/Float 混比按 f64);`String` 按字典序;其余(动态值/结构体)按显示文本序。
 
 ## 2. 冻结签名(T02)
 

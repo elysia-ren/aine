@@ -1990,3 +1990,24 @@ account_book.aine(设计定稿 §69 全形态)编译端到端:项级 `ui Name { 
 - 编译型测试 runner 无进程隔离;大文件预分析单遍耗时未单独计量(发射整体较 HEAD +0~30%,初版 +30~50%);谎言形参兜底与函数作实参装箱仅覆盖直接调用位
 - 已登记分歧:契约违约宿主 rc=1 可捕获 vs D16 exit 101;stderr `[ui] 无效句柄 N`(无头接缝);`ui{}` 真窗口无自动语料进 rust_diff(维持 SKIP)
 - 外部应用侧既有缺陷(两后端一致,非工具链):f-string 不支持嵌套花括号、固定名沙箱跨测试残留
+
+## SD-20:排序序 + 语句分隔符 + f-string 插值边界 + 标准库可达 — 完成 ✅(2026-12-06)
+
+外部应用修正后的清单实测出四条工具链缺陷,其中两条「文法与实现不符」、一条静默错值。语义定稿见 docs/audit/05-语义定稿补遗.md SD-20;登记簿 SD-20 行。
+
+### 修的五处
+1. **`Vec.sort()` 按显示文本排**(数值序错,宿主与 D16 一致故差分抓不到):宿主 `value_order_cmp` 与 D16 `__vsort_num`/`__vsort_str`/`__vsort_val`/`__vsort` 按元素型分派。`[10,9,2,100,1]` → `[1,2,9,10,100]`。
+2. **语句末尾分号被拒**(GRAMMAR.ebnf `';'?` 与实现不符):`parse_block` 吞分号;显式分号 = 语句位,无分号行为不变。
+3. **f-string 插值在结构体字面量的 `}` 处提前终止**并泄漏残留(`C=1)}`):宿主 `eval_fmt` 与 D16 `fstr` 共用 `parser::fmt_brace_end` 按深度配对(字符串内的花括号不计数)。
+4. **标准库对外部项目不可达**:搜索路径追加 `AINE_STDLIB` 与可执行文件同级/上两级 `stdlib`,外部项目任意 CWD 可用 `module path;` / `module strutil;`。
+5. **新内建**:`exit(code)`、`file_rename_noreplace`(Windows `MoveFileExW + MOVEFILE_FAIL_IF_EXISTS`)、`read_bytes(path, max_len)`。
+
+### 顺带修的
+- `Vec.sort()` 在语句位被发成 `{ let mut __v = a; ... }` → **move 掉绑定**,排序后再用 `a` 即 E0382（此前 `.sort()` 在全语料零覆盖）。语句位改 `__vsort*(&mut a);`。
+
+### 测试与验证
+- 差分 **86/0**(82 → 86:+vsortnum/fileops_nr/semis/fstrbrace);parse_diff 13/13;cargo 189;自测 32 案
+- 新语料:`vsortnum`(多位数/浮点/字符串排序)、`fileops_nr`(不覆盖改名 + 限长读取)、`semis`(可选分号)、`fstrbrace`(插值内结构体字面量)
+
+### 登记(后续)
+- `proc_run` 选项(hide_window / 捕获 stderr / 超时)、哈希内建(md5/sha)、本地时区格式化、文件属性(ctime/atime/attrs/is_symlink)、跨目录 `module` — 均确认为真缺口,按内建规范分批落(不进本批)

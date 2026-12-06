@@ -120,17 +120,48 @@ fn inline_module_text(src: &str, dir: &Path, visited: &mut HashSet<PathBuf>) -> 
                 continue;
             }
         };
-        // 搜索路径：同目录 → 同目录../stdlib → CWD stdlib
+        // 搜索路径：入口同目录 → 入口上级/stdlib → AINE_STDLIB → 可执行文件同级 stdlib
+        // → CWD/stdlib。后三条让外部项目也能 `module path;` 用上标准库
+        // (此前只有前两条+CWD, 外部项目拿不到编译器自带 stdlib)。
         let mut mod_path = dir.join(format!("{}.aine", name));
         if !mod_path.exists() {
+            let mut found: Option<PathBuf> = None;
+            // 入口上级/stdlib(编译器树内运行时)
             let alt = dir.join("..").join("stdlib").join(format!("{}.aine", name));
             if alt.exists() {
-                mod_path = alt;
-            } else {
+                found = Some(alt);
+            }
+            // AINE_STDLIB 环境变量(部署/CI 显式指定)
+            if found.is_none() {
+                if let Ok(root) = std::env::var("AINE_STDLIB") {
+                    let p = Path::new(&root).join(format!("{}.aine", name));
+                    if p.exists() {
+                        found = Some(p);
+                    }
+                }
+            }
+            // 可执行文件同级 stdlib(随编译器分发的标准库)
+            if found.is_none() {
+                if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+                    let p = exe_dir.join("stdlib").join(format!("{}.aine", name));
+                    // target/release 下: 退两级找仓库根的 flowc/stdlib
+                    let p2 = exe_dir.join("..").join("..").join("stdlib").join(format!("{}.aine", name));
+                    if p.exists() {
+                        found = Some(p);
+                    } else if p2.exists() {
+                        found = Some(p2);
+                    }
+                }
+            }
+            // CWD/stdlib(在编译器项目根下运行)
+            if found.is_none() {
                 let cwd_std = Path::new("stdlib").join(format!("{}.aine", name));
                 if cwd_std.exists() {
-                    mod_path = cwd_std;
+                    found = Some(cwd_std);
                 }
+            }
+            if let Some(p) = found {
+                mod_path = p;
             }
         }
         let canonical = mod_path.canonicalize().unwrap_or_else(|_| mod_path.clone());

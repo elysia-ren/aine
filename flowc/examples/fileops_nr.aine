@@ -1,0 +1,21 @@
+// fileops_nr —— 不覆盖改名 + read_bytes 限长(撤销校验按内容哈希的用法)
+// file_rename_noreplace: 目标存在即失败(原子判定), 目标空闲才改名
+fn main() {
+    let dir = "_fileops_nr_tmp"
+    dir_create(dir)
+    let a = dir + "/a.txt"
+    let b = dir + "/b.txt"
+    file_delete(a)
+    file_delete(b)
+    print(f"write_a={write_file(a, "AAA")}")
+    print(f"write_b={write_file(b, "BBB")}")
+    print(f"noreplace_busy={file_rename_noreplace(a, b)}")
+    print(f"b_kept={read_file(b)}")
+    print(f"a_kept={read_file(a)}")
+    print(f"delete_b={file_delete(b)}")
+    print(f"noreplace_free={file_rename_noreplace(a, b)}")
+    print(f"b_now={read_file(b)}")
+    print(f"head2={read_bytes(b, 2)}")
+    print(f"all3={read_bytes(b, 99)}")
+    print(f"delete={file_delete(b)}")
+}

@@ -127,6 +127,20 @@ fn __write_file(p: &str, c: &str) -> bool { std::fs::write(p, c).is_ok() }
 fn __append_file(p: &str, c: &str) -> bool { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { f.write_all(c.as_bytes()).is_ok() } else { false } }
 fn __file_exists(p: &str) -> bool { std::path::Path::new(p).exists() }
 fn __file_rename(f: &str, t: &str) -> bool { std::fs::rename(f, t).is_ok() }
+// 不覆盖改名: Windows = MoveFileExW + MOVEFILE_FAIL_IF_EXISTS(原子判定, 与宿主同)
+#[cfg(windows)]
+fn __file_rename_noreplace(f: &str, t: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" { fn MoveFileExW(a: *const u16, b: *const u16, flags: u32) -> i32; }
+    let a: Vec<u16> = std::ffi::OsStr::new(f).encode_wide().chain(std::iter::once(0)).collect();
+    let b: Vec<u16> = std::ffi::OsStr::new(t).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0x40) != 0 }
+}
+#[cfg(not(windows))]
+fn __file_rename_noreplace(f: &str, t: &str) -> bool {
+    if std::path::Path::new(t).exists() { return false; }
+    if std::fs::hard_link(f, t).is_ok() { std::fs::remove_file(f).is_ok() } else { false }
+}
 fn __dir_create(p: &str) -> bool { std::fs::create_dir_all(p).is_ok() }
 fn __file_delete(p: &str) -> bool { std::fs::remove_file(p).is_ok() }
 fn __file_size(p: &str) -> i64 { match std::fs::metadata(p) { Ok(m) => m.len() as i64, Err(_) => -1 } }
@@ -506,6 +520,12 @@ fn __read_bytes(p: &str) -> Vec<i64> {
         Err(e) => { eprintln!("[read_bytes error: {}]", e); Vec::new() }
     }
 }
+fn __read_bytes_n(p: &str, max_len: usize) -> Vec<i64> {
+    match std::fs::read(p) {
+        Ok(b) => b.iter().take(max_len).map(|x| *x as i64).collect(),
+        Err(e) => { eprintln!("[read_bytes error: {}]", e); Vec::new() }
+    }
+}
 fn __write_bytes(p: &str, data: &Vec<i64>) -> bool {
     let bytes: Vec<u8> = data.iter().map(|x| *x as u8).collect();
     std::fs::write(p, bytes).is_ok()
@@ -552,6 +572,25 @@ fn __vconcat<T: Clone>(a: &Vec<T>, b: &Vec<T>) -> Vec<T> {
     let mut r = a.clone(); r.extend(b.iter().cloned()); r
 }
 fn __vsort<T: __Disp>(v: &mut Vec<T>) { v.sort_by(|a, b| a.__disp().cmp(&b.__disp())); }
+// SD-20 sort 序: 数值按值序, 字符串按字符序(String 的 Ord 即字典序), 其余按显示序(与宿主一致)
+fn __vsort_num<T: PartialOrd>(v: &mut Vec<T>) { v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)); }
+fn __vsort_str(v: &mut Vec<String>) { v.sort(); }
+fn __vsort_val(v: &mut Vec<__Val>) {
+    fn k(x: &__Val) -> i64 { match x { __Val::I(_) | __Val::F(_) => 0, __Val::S(_) => 1, __Val::B(_) => 2, __Val::V(_) => 3, __Val::M(_) => 4, __Val::N => 5 } }
+    fn num(x: &__Val) -> f64 { match x { __Val::I(i) => *i as f64, __Val::F(f) => *f, _ => 0.0 } }
+    v.sort_by(|a, b| {
+        let (ka, kb) = (k(a), k(b));
+        if ka != kb { return ka.cmp(&kb); }
+        match (a, b) {
+            (__Val::I(x), __Val::I(y)) => x.cmp(y),
+            (__Val::S(x), __Val::S(y)) => x.cmp(y),
+            (__Val::B(x), __Val::B(y)) => x.cmp(y),
+            (__Val::N, __Val::N) => std::cmp::Ordering::Equal,
+            _ if ka == 0 => num(a).partial_cmp(&num(b)).unwrap_or(std::cmp::Ordering::Equal),
+            _ => a.__disp().cmp(&b.__disp()),
+        }
+    });
+}
 fn __read_file(p: &str) -> String {
     match std::fs::read_to_string(p) { Ok(s) => s, Err(e) => format!("[read_file error: {}]", e) }
 }
@@ -2709,7 +2748,8 @@ impl Emitter {
                             // 走表达式位的 `{ let mut __v = a; __vsort(&mut __v); __v }` 会 move 掉绑定,
                             // 后续再用 a 即 E0382(此前 sort 在语料里零覆盖, 故一直未被差分发现)。
                             "sort" if matches!(self.infer(base), RTy::Vec(_)) => {
-                                return format!("__vsort(&mut {});", bs);
+                                let helper = self.sort_helper(base);
+                                return format!("{}(&mut {});", helper, bs);
                             }
                             "clear" if matches!(self.infer(base), RTy::Vec(_) | RTy::Map(_)) => {
                                 return format!("{}.clear();", bs);
@@ -2981,13 +3021,14 @@ impl Emitter {
                     if n == "base64_encode" || n == "json_encode" { return RTy::Str; }
                     if n == "json_decode" { return RTy::Named("__Val".into()); }
                     if n == "write_file" || n == "append_file" || n == "write_bytes" || n == "file_exists" { return RTy::Bool; }
+                    if n == "file_rename_noreplace" { return RTy::Bool; }
                     if n == "file_rename" || n == "dir_create" || n == "file_delete" || n == "is_dir" { return RTy::Bool; }
                     if n == "file_size" || n == "file_mtime" { return RTy::I64; }
                     if n == "proc_run" { return RTy::Named("__Val".into()); }
                     if n == "read_line" { return RTy::Str; }
                     if n == "now" || n == "now_ms" { return RTy::I64; }
                     if n == "file_list" { return RTy::Vec(Box::new(RTy::Str)); }
-                    if n == "sleep" || n == "print" { return RTy::Unit; }
+                    if n == "sleep" || n == "print" || n == "exit" { return RTy::Unit; }
                 }
                 if let Some(n) = &name {
                     if let Some((en, _)) = self.variant_of(n) {
@@ -4044,6 +4085,19 @@ impl Emitter {
         }
     }
 
+    /// SD-20: 排序助手按元素型选择 —— 数值按值序, String 按字典序, 其余(含 __Val/结构体)按显示序
+    fn sort_helper(&mut self, base: &Expr) -> &'static str {
+        match self.infer(base) {
+            RTy::Vec(e) => match &*e {
+                RTy::I64 | RTy::F64 => "__vsort_num",
+                RTy::Str => "__vsort_str",
+                RTy::Named(n) if n == "__Val" => "__vsort_val",
+                _ => "__vsort",
+            },
+            _ => "__vsort",
+        }
+    }
+
     fn index_emit(&mut self, base: &Expr, index: &Expr) -> String {
         let bt = self.infer(base);
         let bs = self.expr_no_clone(base);
@@ -4188,6 +4242,11 @@ impl Emitter {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__file_exists(&{})", p);
                     }
+                    "file_rename_noreplace" => {
+                        let f = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let t = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__file_rename_noreplace(&{}, &{})", f, t);
+                    }
                     "file_rename" => {
                         let f = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         let t = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
@@ -4221,7 +4280,12 @@ impl Emitter {
                     }
                     "read_bytes" => {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
-                        return format!("__read_bytes(&{})", p);
+                        // 可选第 2 参: 最多读取字节数
+                        let m2 = args.get(1).map(|a| self.expr(&a.expr));
+                        return match m2 {
+                            Some(m) => format!("__read_bytes_n(&{}, ({}).max(0i64) as usize)", p, m),
+                            None => format!("__read_bytes(&{})", p),
+                        };
                     }
                     "write_bytes" => {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
@@ -4231,6 +4295,10 @@ impl Emitter {
                     "file_list" => {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__file_list(&{})", p);
+                    }
+                    "exit" => {
+                        let c = args.first().map(|a| self.expr(&a.expr)).unwrap_or_else(|| "0i64".into());
+                        return format!("{{ std::process::exit((({}) as i32)); }}", c);
                     }
                     "sleep" => {
                         let m2 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
@@ -4552,7 +4620,10 @@ impl Emitter {
             (RTy::Vec(_), "contains") => format!("{}.contains(&{})", bs, a0.unwrap_or_default()),
             (RTy::Vec(_), "concat") => format!("__vconcat(&{}, &{})", bs, a0.unwrap_or_default()),
             (RTy::Vec(_), "clear") => format!("{{ let mut __v = {}; __v.clear(); __v }}", bs),
-            (RTy::Vec(_), "sort") => format!("{{ let mut __v = {}; __vsort(&mut __v); __v }}", bs),
+            (RTy::Vec(_), "sort") => {
+                let helper = self.sort_helper(base);
+                format!("{{ let mut __v = {}; {}(&mut __v); __v }}", bs, helper)
+            }
             (RTy::Vec(_), "iter") => format!("{}.iter().cloned()", bs),
             (RTy::Map(_), "new") => "__Map::new()".into(),
             // Map.new() 的 base 推断常为 Unknown(Ident{Map} 无绑定),在此兜住

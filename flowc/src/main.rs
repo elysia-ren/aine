@@ -577,6 +577,11 @@ fn run_interp(path: &str, prog_args: Vec<String>) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Ok(Err(aine::interp::RtError::Exit(code))) => {
+            // exit(code): 静默以该退出码结束(不当作运行时错误打印)
+            let c = code.clamp(0, 255) as u8;
+            ExitCode::from(c)
+        }
         Ok(Err(e)) => {
             eprintln!("运行时错误: {}", aine::interp::rt_error_text(&e));
             ExitCode::FAILURE

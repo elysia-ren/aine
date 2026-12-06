@@ -174,9 +174,9 @@ pub const BUILTIN_GLOBALS: &[&str] = &[
     "print", "now", "now_ms", "run_ui", "db", "http", "read_file", "write_file", "append_file", "file_exists",
     "read_bytes", "write_bytes", "base64_encode", "base64_decode", "to_bytes", "bytes_to_string",
     // Std API (docs/STD_API_SPEC.md): 服务化档
-    "read_line", "env", "sleep", "json_encode", "json_decode", "http_request", "file_list",
+    "read_line", "env", "sleep", "exit", "json_encode", "json_decode", "http_request", "file_list",
     // 文件操作原子（Hyacine Rename 驱动新增）：rename/mkdir-p/delete/stat
-    "file_rename", "dir_create", "file_delete", "file_size", "file_mtime", "is_dir",
+    "file_rename", "file_rename_noreplace", "dir_create", "file_delete", "file_size", "file_mtime", "is_dir",
     "proc_run",
     "edit_new", "listbox_ondblclick", "listbox_get",
     // UI 档(docs/STD_API_SPEC.md): 仅原生路径

@@ -177,6 +177,8 @@ pub enum RtError {
     /// a return statement executed inside an expression block; the
     /// enclosing function must return this value
     Return(Value),
+    /// `exit(code)` — 以给定退出码终止进程(宿主 rc=code, D16 同)
+    Exit(i64),
 }
 
 impl RtError {
@@ -2016,6 +2018,15 @@ impl Interp {
                 }
                 Ok(Value::Vec(std::sync::Arc::new(out)))
             }
+            "exit" => {
+                let code = match args.first() {
+                    Some(Value::Int(i)) => *i,
+                    Some(Value::Float(f)) => *f as i64,
+                    Some(Value::Bool(b)) => *b as i64,
+                    _ => 0,
+                };
+                Err(RtError::Exit(code))
+            }
             "sleep" => {
                 let ms = match args.first() {
                     Some(Value::Int(i)) => *i,
@@ -2201,6 +2212,13 @@ impl Interp {
                 let path = args.first().map(|v| v.display()).unwrap_or_default();
                 Ok(Value::Bool(std::path::Path::new(&path).exists()))
             }
+            // 不覆盖改名: 目标已存在即失败(Windows = MoveFileExW + MOVEFILE_FAIL_IF_EXISTS,
+            // 原子判定; 检查+改名两步有空窗, 不能用来实现"绝不覆盖")
+            "file_rename_noreplace" => {
+                let from = args.first().map(|v| v.display()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(rename_noreplace(&from, &to)))
+            }
             "file_rename" => {
                 let from = args.first().map(|v| v.display()).unwrap_or_default();
                 let to = args.get(1).map(|v| v.display()).unwrap_or_default();
@@ -2284,9 +2302,15 @@ impl Interp {
             }
             "read_bytes" => {
                 let path = args.first().map(|v| v.display()).unwrap_or_default();
+                // 可选第 2 参: 最多读取的字节数(撤销校验按内容哈希时避免整读大文件)
+                let max_len = match args.get(1) {
+                    Some(Value::Int(n)) if *n >= 0 => Some(*n as usize),
+                    _ => None,
+                };
                 match std::fs::read(&path) {
                     Ok(bytes) => {
-                        let items: Vec<Value> = bytes.iter().map(|b| Value::Int(*b as i64)).collect();
+                        let take = max_len.map(|m| m.min(bytes.len())).unwrap_or(bytes.len());
+                        let items: Vec<Value> = bytes[..take].iter().map(|b| Value::Int(*b as i64)).collect();
                         Ok(Value::Vec(items.into()))
                     }
                     Err(e) => Ok(Value::Str(format!("[read_bytes error: {}]", e).into())),
@@ -2512,7 +2536,7 @@ impl Interp {
                         Ok(Some(Value::Unit))
                     }
                     "sort" => {
-                        items.sort_by(|a, b| a.display().cmp(&b.display()));
+                        items.sort_by(value_order_cmp);
                         Ok(Some(Value::Unit))
                     }
                     "set" => {
@@ -2687,7 +2711,7 @@ impl Interp {
                 "clear" => Ok(Value::Vec(Vec::new().into())),
                 "sort" => {
                     let mut new_items: Vec<Value> = items.iter().cloned().collect();
-                    new_items.sort_by(|a, b| a.display().cmp(&b.display()));
+                    new_items.sort_by(value_order_cmp);
                     Ok(Value::Vec(new_items.into()))
                 }
                 "set" => {
@@ -2852,6 +2876,47 @@ impl Interp {
 }
 
 /// Public text of a runtime error (for the CLI).
+/// 不覆盖改名(跨平台): Windows 用 MoveFileExW + MOVEFILE_FAIL_IF_EXISTS 原子判定;
+/// 其余平台退化为 hard_link + remove(同卷文件; 目标已存在即失败)。
+#[cfg(windows)]
+fn rename_noreplace(from: &str, to: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_FAIL_IF_EXISTS: u32 = 0x40;
+    let a: Vec<u16> = std::ffi::OsStr::new(from).encode_wide().chain(std::iter::once(0)).collect();
+    let b: Vec<u16> = std::ffi::OsStr::new(to).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_FAIL_IF_EXISTS) != 0 }
+}
+
+#[cfg(not(windows))]
+fn rename_noreplace(from: &str, to: &str) -> bool {
+    if std::path::Path::new(to).exists() {
+        return false;
+    }
+    if std::fs::hard_link(from, to).is_ok() {
+        std::fs::remove_file(from).is_ok()
+    } else {
+        false
+    }
+}
+
+/// SD-20 sort 序: 数值按值序(Int/Float 混比按 f64), 字符串按字符序, 其余按显示文本。
+/// 此前一律 display 比较 → [10,9,2,100,1] 排成 [1,10,100,2,9](数值序错, 差分抓不到因为两路一致)。
+fn value_order_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Equal),
+        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => a.display().cmp(&b.display()),
+    }
+}
+
 pub fn rt_error_text(e: &RtError) -> String {
     err_text(e)
 }
@@ -2883,6 +2948,7 @@ fn err_text(e: &RtError) -> String {
         RtError::Msg(m) => m.clone(),
         RtError::Propagate(v) => format!("Err({})", v.display()),
         RtError::Return(v) => format!("return({})", v.display()),
+        RtError::Exit(c) => format!("exit({})", c),
     }
 }
 
@@ -2891,6 +2957,7 @@ fn err_value(e: &RtError) -> Value {
         RtError::Msg(m) => Value::Str(m.clone().into()),
         RtError::Propagate(v) => v.clone(),
         RtError::Return(v) => v.clone(),
+        RtError::Exit(c) => Value::Int(*c),
     }
 }
 
