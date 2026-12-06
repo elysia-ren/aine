@@ -29,6 +29,7 @@ cargo build --release          # 构建宿主
 ```bash
 cargo test --release                       # 190 项(含负向集 + 发射冒烟)
 python conformance/rust_diff.py            # 差分:宿主 vs D16 字节一致(当前 80 过 / 0 败)
+python conformance/selfhost_diff.py        # 自举 Rust 后端(M6): 行为等价(当前 2 过 / 0 败)
 ```
 
 ## 目录地图
@@ -39,6 +40,7 @@ examples/       自举链 + 差分语料 + UI 应用(见 examples/README.md 地�
 examples/_archive/  历史调试探针/陈旧变体(37 个,git 历史可查,不参与任何门禁)
 conformance/    差分驱动(rust_diff.py)+ conf_*.aine 语料
 _archive/       冻结归档:C 后端自举链 + rt_* 轨语料(c-backend/ + zip)、历史调试探针
+selfhost/       用 Aine 写的 Rust 后端(M6 真自举; 见 selfhost/README.md)
 stdlib/         Aine 标准库(模块按名加载)
 docs/           IDE 架构 / 语法 / 标准库 API(STD_API_SPEC.md 含内建签名表)
 ```

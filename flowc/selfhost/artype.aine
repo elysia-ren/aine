@@ -1,0 +1,1866 @@
+// altype 模块：类型工具（自举拆分验证 —— 从 transpiler.aine 移入，扁平注册）
+
+fn first_type_arg(t: String) -> String {
+    var depth = 0
+    var out = ""
+    var started = false
+    for c in t {
+        if c == "<" {
+            if depth > 0 { out = out + c }
+            depth = depth + 1
+            started = true
+        } else if c == ">" {
+            depth = depth - 1
+            if depth > 0 { out = out + c }
+            else { break }
+        } else if c == "," && depth == 1 {
+            break
+        } else if started && depth > 0 {
+            out = out + c
+        }
+    }
+    return out
+}
+
+fn second_type_arg(t: String) -> String {
+    // Result<T, E> → E；Map<K, V> → V（嵌套泛型的 <> 必须保留：Vec<Vec<i32>> → Vec<i32>）
+    var depth = 0
+    var out = ""
+    var started = false
+    for c in t {
+        if c == "<" {
+            if depth > 0 { out = out + c }
+            depth = depth + 1
+        } else if c == ">" {
+            depth = depth - 1
+            if depth == 0 { break }
+            out = out + c
+        } else if c == "," && depth == 1 {
+            started = true
+        } else if started && depth >= 1 {
+            out = out + c
+        }
+    }
+    return out
+}
+
+fn method_ret(mname: String, argc: i32) -> String {
+    if mname == "len" { return "i32" }
+    if mname == "trim" { return "String" }
+    if mname == "replace" && argc == 2 { return "String" }
+    if mname == "split" { return "Vec<String>" }
+    if mname == "to_i32" { return "i32" }
+    if mname == "to_f64" { return "f64" }
+    if mname == "starts_with" || mname == "contains" || mname == "ends_with" { return "bool" }
+    if mname == "push" { return "()" }
+    if mname == "iter" { return "Vec" }
+    if mname == "map" { return "Vec" }
+    if mname == "sum" { return "i64" }  // px2: 整数主路径(浮点 sum print 分派登记)
+    if mname == "new" { return "Map" }
+    if mname == "set" || mname == "remove" { return "()" }
+    if mname == "get" || mname == "pop" { return "Option" }
+    if mname == "contains" { return "bool" }
+    if mname == "keys" { return "Vec<String>" }
+    if mname == "values" { return "Vec" }
+    return "infer"
+}
+
+fn payload_member(ty: Option<String>, user_types: Vec<String>) -> String {
+    match ty {
+        Some(t) {
+            if t == "String" { return "s" }
+            // W42/SD-1: 64 位域整数族统一 .i 槽(全部 long long 表示)
+            if t == "i32" { return "i" }
+            if t == "i64" || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" { return "i" }
+            if t == "f64" { return "f" }
+            if t == "f32" { return "f" }
+            // bool: 存 .i 槽, 打印按 "b" 分派(al_opt_str_b)
+            if t == "bool" { return "b" }
+            // char ≡ 1 字符 String(SD-4): .s 槽
+            if t == "char" { return "s" }
+            if t.starts_with("Vec<") { return "v" }
+            if t.starts_with("Map<") { return "p" }
+            if contains_str(user_types, t) { return "t_" + t }
+            return "p"
+        }
+        None { return "p" }
+    }
+}
+
+
+// Option<T>/Result<T> 泛型参数提取：第一个 <...> 参数
+
+
+// 表达式 → C 类型（闭包体返回类型推断用）
+fn expr_ctype(e: Expr, varnames: Vec<String>, vartypes: Vec<String>, fnames: Vec<String>, freturns: Vec<String>, snames: Vec<String>, sfnames: Vec<String>, sftypes: Vec<String>, user_types: Vec<String>) -> String {
+    match e {
+        EInt(n) { return "long long" }
+        EFloat(n) { return "double" }
+        EStr(s) { return "char*" }
+        EIdent(n) {
+            let vt = var_type(n, varnames, vartypes)
+            match vt {
+                Some(t) { return c_type(Some(t), user_types) }
+                None { return "int" }
+            }
+        }
+        EField(b, fname) {
+            let bt = base_type(b, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+            match bt {
+                Some(t) {
+                    let ft = struct_field_ty(t, fname, snames, sfnames, sftypes)
+                    match ft {
+                        Some(ftv) { return c_type(Some(ftv), user_types) }
+                        None { return "" }
+                    }
+                }
+                None { return "" }
+            }
+        }
+        ECall(callee, args) {
+            match callee {
+                EIdent(fnname) {
+                    let fr = fn_return(fnname, fnames, freturns)
+                    match fr {
+                        Some(rt) { return c_type(Some(rt), user_types) }
+                        None { return "int" }
+                    }
+                }
+                EField(ib, mname) {
+                    // 整型链求和：X.iter().map(p { int体).sum() → int（与发射器的 long 累加一致） }
+                    if mname == "sum" && args.len() == 0 {
+                        match ib {
+                            ECall(mc, margs) {
+                                match mc {
+                                    EField(inner, mm) {
+                                        if mm == "map" && margs.len() == 1 {
+                                            match margs[0] {
+                                                EClosure(ps, bbody) {
+                                                    var seeded_n: Vec<String> = []
+                                                    var seeded_t: Vec<String> = []
+                                                    for n2 in varnames { seeded_n.push(n2) }
+                                                    for t2 in vartypes { seeded_t.push(t2) }
+                                                    if ps.len() > 0 {
+                                                        seeded_n.push(ps[0].name)
+                                                        seeded_t.push("i32")
+                                                    }
+                                                    let bct = expr_ctype(bbody, seeded_n, seeded_t, fnames, freturns, snames, sfnames, sftypes, user_types)
+                                                    if bct == "double" {
+                                                        return "double"
+                                                    }
+                                                    return "int"
+                                                }
+                                                _ {}
+                                            }
+                                        }
+                                    }
+                                    _ {}
+                                }
+                            }
+                            _ {}
+                        }
+                    }
+                    // SD-9: Option 返回方法(get/pop) → al_opt
+                    if method_ret(mname, args.len()) == "Option" { return "al_opt" }
+                    c_type(Some(method_ret(mname, args.len())), user_types)
+                }
+                _ { return "int" }
+            }
+        }
+        EBin(op, l, r) {
+            if op == "+" && expr_is_string(l, r, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes) {
+                return "char*"
+            }
+            return expr_ctype(l, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes, user_types)
+        }
+        EUnary(_, x) { return expr_ctype(x, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes, user_types) }
+        EIndex(b, idx) {
+            // 切片 s[a..b] → String（char*）；单索引按 base 类型
+            match idx {
+                ERange(_, _) { return "char*" }
+                _ {}
+            }
+            let bt = base_type(b, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+            match bt {
+                Some(t) {
+                    if t.starts_with("Vec<") { return c_type(Some(first_type_arg(t)), user_types) }
+                    if t == "String" { return "char*" }
+                    return "int"
+                }
+                None { return "int" }
+            }
+        }
+        _ { return "int" }
+    }
+}
+
+
+// Option/Result 载荷类型 -> al_opt 联合体成员名
+
+
+// Some(x)/Ok(x) 载荷表达式 -> al_opt 联合体成员名
+fn some_member(e: Expr, user_types: Vec<String>, varnames: Vec<String>, vartypes: Vec<String>, snames: Vec<String>, sfnames: Vec<String>, sftypes: Vec<String>, fnames: Vec<String>, freturns: Vec<String>, vnames2: Vec<String>, vowners2: Vec<String>) -> String {
+    match e {
+        EStr(s) { return "s" }
+        EInt(n) { return "i" }
+        EFloat(n) { return "f" }
+        EVec(items) { return "v" }
+        // 结构体字面量载荷 → 用户类型成员 t_<T>(堆复制语义)
+        EStruct(ty0, _) {
+            if contains_str(user_types, ty0) { return "t_" + ty0 }
+            return "p"
+        }
+        // 嵌套函数调用(如 Some(MarkerKind_MkExplicit(cmd))) → 按函数返回类型
+        ECall(cf2, ca2) {
+            match cf2 {
+                EIdent(cfn2) {
+                    // 变体构造调用 → 其所属枚举即载荷类型
+                    match variant_owner(cfn2, vnames2, vowners2) {
+                        Some(o2) { return payload_member(Some(o2), user_types) }
+                        None {}
+                    }
+                    match fn_return(cfn2, fnames, freturns) {
+                        Some(rt2) { return payload_member(Some(rt2), user_types) }
+                        None {}
+                    }
+                }
+                _ {}
+            }
+            return "p"
+        }
+        // 嵌套枚举构造（EMatch/EClosure 等）→ 用户枚举载荷 t_<T>
+        EMatch(ms2, ma2) { return "t_Stmt" }
+        EClosure(ps2, b2) { return "t_Expr" }
+        EIdent(n) {
+            // W42: bool 字面量载荷(语言层 true/false 为 EIdent)
+            if n == "true" || n == "false" { return "b" }
+            let vt = var_type(n, varnames, vartypes)
+            match vt {
+                Some(_) { return payload_member(vt, user_types) }
+                None {
+                    // 裸变体实参(如 Some(MkText))→ 所属枚举 → t_<T> 堆复制槽
+                    match variant_owner(n, vnames2, vowners2) {
+                        Some(o) { return payload_member(Some(o), user_types) }
+                        None { return "p" }
+                    }
+                }
+            }
+        }
+        // Vec 元素索引实参 Some(xs[i]) → 按元素类型选槽
+        // (此前无臂落默认 "p"/"v" → int 元素写进 .v 槽/void* → 读回垃圾/段错误)
+        // String[i] → D15 字符语义: 单字符 String → .s 槽
+        EIndex(ib, ii) {
+            match ii {
+                ERange(_, _) { return "s" }
+                _ {}
+            }
+            var is_cli = false
+            match ib {
+                EIdent(cn) { if cn == "cli_args" { is_cli = true } }
+                _ {}
+            }
+            if is_cli { return "s" }
+            let bt = base_type(ib, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+            match bt {
+                Some(t2) {
+                    if t2.starts_with("Vec<") {
+                        return payload_member(Some(first_type_arg(t2)), user_types)
+                    }
+                    if t2 == "String" { return "s" }
+                }
+                None {}
+            }
+            return "p"
+        }
+        EField(base2, fname2) {
+            match base2 {
+                EIdent(bn2) {
+                    let bt = var_type(bn2, varnames, vartypes)
+                    match bt {
+                        Some(t2) {
+                            let ft2 = struct_field_ty(t2, fname2, snames, sfnames, sftypes)
+                            match ft2 {
+                                Some(ftv2) { return payload_member(Some(ftv2), user_types) }
+                                None { return "p" }
+                            }
+                        }
+                        None { return "p" }
+                    }
+                }
+                _ { return "p" }
+            }
+        }
+        _ { return "p" }
+    }
+}
+
+
+// 模式构造器名：Some(x) → [Some]；SReturn(Some(e)) → [SReturn, Some]；_ → [_]
+fn pat_ctors(pat: String) -> Vec<String> {
+    var out: Vec<String> = []
+    var cur = ""
+    var depth = 0
+    for c in pat {
+        if c == "(" {
+            if depth == 0 || depth == 1 { out.push(cur) }
+            cur = ""
+            depth += 1
+        } else if c == ")" {
+            depth -= 1
+            cur = ""
+        } else if c == "," {
+            cur = ""
+        } else if depth == 0 || depth == 1 {
+            cur = cur + c
+        }
+    }
+    if cur.len() > 0 { out.push(cur) }
+    return out
+}
+
+
+// 模式绑定名（排除构造器名与字符串字面量）
+fn pat_binds(pat: String) -> Vec<String> {
+    var out: Vec<String> = []
+    var cur = ""
+    var depth = 0
+    var in_str = false
+    for c in pat {
+        if in_str {
+            if c == "\"" { in_str = false }
+            continue
+        }
+        if c == "\"" {
+            in_str = true
+            cur = ""
+            continue
+        }
+        if c == "(" {
+            cur = ""
+            depth += 1
+            continue
+        }
+        if c == "," || c == ")" {
+            if cur.len() > 0 && is_ident(cur) && cur != "_" {
+                out.push(cur)
+            }
+            cur = ""
+            if c == ")" { depth -= 1 }
+            continue
+        }
+        if depth > 0 { cur = cur + c }
+    }
+    return out
+}
+
+
+// 绑定的索引路径："SReturn(Some(e))" 中 e → "0,0"
+fn pat_bind_path(pat: String, name: String) -> String {
+    var counters: Vec<i32> = []
+    var depth = 0
+    var cur = ""
+    var in_str = false
+    for c in pat {
+        if in_str {
+            if c == "\"" { in_str = false }
+            continue
+        }
+        if c == "\"" {
+            in_str = true
+            cur = ""
+            continue
+        }
+        if c == "(" {
+            counters.push(0)
+            depth += 1
+            cur = ""
+            continue
+        }
+        if c == "," {
+            if cur == name { return join_i32(counters, ",") }
+            let n = counters.len()
+            if n > 0 {
+                let t = counters[n - 1]
+                counters = counters[0..n - 1]
+                counters.push(t + 1)
+            }
+            cur = ""
+            continue
+        }
+        if c == ")" {
+            if cur == name { return join_i32(counters, ",") }
+            if counters.len() > 0 {
+                counters = counters[0..counters.len() - 1]
+            }
+            depth -= 1
+            cur = ""
+            continue
+        }
+        if depth > 0 { cur = cur + c }
+    }
+    return "0"
+}
+
+
+// 模式字面量载荷："Some(\"i32\")" → Some("i32")；无字面量 → None
+fn pat_literal(pat: String) -> Option<String> {
+    var in_str = false
+    var out = ""
+    for c in pat {
+        if c == "\"" {
+            if in_str { return Some(out) }
+            in_str = true
+        } else if in_str {
+            out = out + c
+        }
+    }
+    return None
+}
+
+
+fn struct_field_ty(sname: String, fname: String, snames: Vec<String>, fnames: Vec<String>, ftypes: Vec<String>) -> Option<String> {
+    var i = 0
+    for sn in snames {
+        if sn == sname && fnames[i] == fname {
+            return Some(ftypes[i])
+        }
+        i += 1
+    }
+    return None
+}
+
+
+// 变体第 idx 个字段的类型
+fn enum_field_ty(vname: String, idx: String, vfnames: Vec<String>, vftypes: Vec<String>) -> Option<String> {
+    var cur = 0
+    var i = 0
+    for vn in vfnames {
+        if vn == vname {
+            if f"{cur}" == idx { return Some(vftypes[i]) }
+            cur += 1
+        }
+        i += 1
+    }
+    return None
+}
+
+
+// 表达式元素类型推断（数组字面量用）：struct 字面量 → 类型名；数字/串 → 内建
+fn elem_expr_type(e: Expr, varnames: Vec<String>, vartypes: Vec<String>, fnames: Vec<String>, freturns: Vec<String>, snames: Vec<String>, sfnames: Vec<String>, sftypes: Vec<String>) -> String {
+    match e {
+        EStruct(ty, _) { return ty }
+        EInt(n) { return "i32" }
+        EFloat(n) { return "f64" }
+        EStr(s) { return "String" }
+        EIdent(n) {
+            let vt = var_type(n, varnames, vartypes)
+            match vt {
+                Some(t) { return t }
+                None { return "infer" }
+            }
+        }
+        ECall(callee, args) {
+            match callee {
+                EIdent(fnname) {
+                    let fr = fn_return(fnname, fnames, freturns)
+                    match fr {
+                        Some(rt) { return rt }
+                        None { return "infer" }
+                    }
+                }
+                EField(_, mname) { return method_ret(mname, args.len()) }
+                _ { return "infer" }
+            }
+        }
+        _ { return "infer" }
+    }
+}
+
+
+// Result<T, E> 的 Ok 载荷 → C 类型 / 联合体成员
+fn result_ok_ct(t: String, user_types: Vec<String>) -> String {
+    let ok = first_type_arg(t)
+    if ok == "i32" { return "int" }
+    if ok == "f64" { return "double" }
+    if ok == "String" { return "char*" }
+    if ok.starts_with("Vec<") { return "al_vec" }
+    if ok == "()" { return "int" }
+    if contains_str(user_types, ok) { return "struct " + ok }
+    if ok.starts_with("fn(") { fn_type_id(ok) }
+    if ok.starts_with("fn(") { fn_type_id(ok) }
+    return "void*"
+}
+
+
+fn result_ok_mem(t: String, user_types: Vec<String>) -> String {
+    return payload_member(Some(first_type_arg(t)), user_types)
+}
+
+
+// 模式绑定 → C 解构行：auto <name> = <scrut>.<access>;
+fn pat_bind_lines(pat: String, scrut_c: String, mem: String, err_mem: String, vfnames: Vec<String>, vftypes: Vec<String>, user_types: Vec<String>, scrut_ty: String, vnames3: Vec<String>, vowners3: Vec<String>) -> Vec<String> {
+    var out: Vec<String> = []
+    let ctors = pat_ctors(pat)
+    let binds = pat_binds(pat)
+
+
+    let n = binds.len()
+    if n == 0 { out }
+    let nl = ctors.len()
+    for bi in 0..n {
+        let b = binds[bi]
+        let path = pat_bind_path(pat, b)
+
+        let idxs = str_split(path, ",")
+        var access = scrut_c
+        // 本绑定最终字段的 Aine 类型(声明具体 C 类型用; 空 = 未知)
+        var last_ft = ""
+        // 迭代边界 = 该绑定的路径层数（非模式构造器层数）：
+        // 纯标识符绑定的路径短于 ctor 深度（兄弟变体也占 ctor 层）
+        for k in 0..idxs.len() {
+            let part = ctors[k]
+            if part == "Some" || part == "Ok" {
+                if k == 0 {
+                    access = access + ".data." + mem
+                    if mem.starts_with("t_") {
+                        access = "(*" + access + ")"
+                    }
+                    if scrut_ty.starts_with("Option<") || scrut_ty.starts_with("Result<") {
+                        last_ft = first_type_arg(scrut_ty)
+                    }
+                    // p 载荷带具体类型（Map 等）→ 解引用 + 显式转型
+                    if mem == "p" && scrut_ty.starts_with("Option<") {
+                        let vt0 = first_type_arg(scrut_ty)
+                        let vct0 = c_type(Some(vt0), user_types)
+                        if vct0 == "al_map" || vct0 == "al_vec" || vct0.starts_with("struct ") {
+                            access = "*(" + vct0 + "*)(" + access + ")"
+                        }
+                    }
+                } else {
+                    let parent = ctors[k - 1]
+                    let pidx = idxs[k - 1]
+                    var pm = "p"
+                    let ft = enum_field_ty(parent, pidx, vfnames, vftypes)
+                    match ft {
+                        Some(ftv) {
+                            last_ft = ftv
+                            if ftv.starts_with("Option<") || ftv.starts_with("Result<") {
+                                pm = payload_member(Some(first_type_arg(ftv)), user_types)
+                            }
+                        }
+                        None {}
+                    }
+                    access = access + ".data." + pm
+                    if pm.starts_with("t_") {
+                        access = "(*" + access + ")"
+                    }
+                }
+            } else if part == "None" {
+                // 无载荷绑定
+            } else if part == "Err" {
+                // Err(e)：Result 的 Err 载荷绑定（用 err_mem）
+                if k == 0 {
+                    access = access + ".data." + err_mem
+                    if err_mem.starts_with("t_") {
+                        access = "*" + access
+                    }
+                    if scrut_ty.starts_with("Result<") {
+                        last_ft = second_type_arg(scrut_ty)
+                    }
+                } else {
+                    let parent = ctors[k - 1]
+                    let pidx = idxs[k - 1]
+                    var pm = "p"
+                    let ft = enum_field_ty(parent, pidx, vfnames, vftypes)
+                    match ft {
+                        Some(ftv) {
+                            if ftv.starts_with("Option<") || ftv.starts_with("Result<") {
+                                last_ft = first_type_arg(ftv)
+                                pm = payload_member(Some(first_type_arg(ftv)), user_types)
+                            }
+                        }
+                        None {}
+                    }
+                    access = access + ".data." + pm
+                    if pm.starts_with("t_") {
+                        access = "(*" + access + ")"
+                    }
+                }
+            } else {
+                access = access + ".data." + part + "._" + idxs[k]
+                // 自递归载荷(类型 == 被匹配枚举自身)在 union 中为指针, 须解引用
+                let ft3 = enum_field_ty(part, idxs[k], vfnames, vftypes)
+                match ft3 {
+                    Some(ftv3) {
+                        last_ft = ftv3
+                        // 自递归载荷(类型 == 被匹配枚举自身)在 union 中为指针。
+                        // scrut_ty 已知时直接比较; 未知(嵌套绑定)时用构造器所属枚举判定
+                        // 存储不变量(SEnum 发射): 载荷类型 == 所属枚举自身 → 指针, 否则按值。
+                        // 一律用 owner 判定(扁平 var 表对 scrut_ty 的推断可跨函数撞名失真)
+                        var is_ptr = false
+                        let own = variant_owner(part, vnames3, vowners3)
+                        match own {
+                            Some(o) {
+                                if o == ftv3 {
+                                    is_ptr = true
+                                }
+                            }
+                            None {}
+                        }
+                        if is_ptr {
+                            access = "(*" + access + ")"
+                        }
+                    }
+                    None {}
+                }
+            }
+        }
+        // 绑定声明一律用具体 C 类型（auto 在 C99 非 C23 下退化为隐式 int, 编译必错）:
+        // 已知字段类型 → c_type; 兜底 void*
+        var decl_ty = "void*"
+        if last_ft != "" {
+            let cct = c_type(Some(last_ft), user_types)
+            if cct != "" {
+                decl_ty = cct
+            }
+        }
+        // 旧推断路径保留: Option<T> 单层绑定的显式转型一致性
+        let vt = first_type_arg(scrut_ty)
+        if decl_ty == "void*" && vt != "" && ctors.len() == 1 && idxs.len() == 1 {
+            if ctors[0] == "Some" || ctors[0] == "Ok" {
+                let vct = c_type(Some(vt), user_types)
+                if vct != "" {
+                    decl_ty = vct
+                }
+            }
+        }
+        out.push(decl_ty + " " + ckw_escape(b) + " = " + access + ";")
+    }
+    return out
+}
+
+
+// type mapping: Aine type -> C type
+// fn 类型 → 规范 typedef 名（非标识符字符折叠为 _）
+fn fn_type_id(ty: String) -> String {
+    // 显式字符集映射（is_ident_continue 在 C 侧收 char，字符串切片为 String 不匹配）
+    var out = "al_fn_"
+    var i = 0
+    while i < ty.len() {
+        var ch = ty[i..i + 1]
+        if ch == "(" {
+            out = out + "_"
+        } else if ch == ")" {
+            out = out + "_"
+        } else if ch == "," {
+            out = out + "_"
+        } else if ch == "-" {
+            out = out + "_"
+        } else if ch == ">" {
+            out = out + "_"
+        } else if ch == "<" {
+            out = out + "_"
+        } else {
+            out = out + ch
+        }
+        i += 1
+    }
+    return out
+}
+
+
+fn c_type(ty: Option<String>, user_types: Vec<String>) -> String {
+    match ty {
+        Some(t) {
+            if t == "i32" { return "long long" }
+            if t == "i64" { return "long long" }
+            // SD-1 64 位域: 无符号/usize 统一有符号 64 位算术; f32 别名双精度
+            if t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" { return "long long" }
+            if t == "f32" { return "double" }
+            if t == "f64" { return "double" }
+            if t == "bool" { return "int" }
+            // SD-4/W43: char ≡ 1 字符 String → char*(单字节 C char 装不下一个码点)
+            if t == "char" { return "char*" }
+            if t == "String" { return "char*" }
+            if t.starts_with("Vec<") { return "al_vec" }
+            if t.starts_with("Map<") || t == "Map" { return "al_map" }
+            if t.starts_with("Option<") || t.starts_with("Result<") { return "al_opt" }
+            if contains_str(user_types, t) { return "struct " + t }
+            if t.starts_with("fn(") { return fn_type_id(t) }
+    return "void*"
+        }
+        None { return "int" }
+    }
+}
+
+
+// 参数声明：普通类型 c_type(t) + name；fn 指针类型需名字嵌入 —— R (*name)(A, B)
+fn c_param_decl(ty: String, name: String, user_types: Vec<String>) -> String {
+    if ty.starts_with("fn(") {
+        var depth = 0
+        var i = 3
+        var close = 0 - 1
+        while i < ty.len() {
+            let ch = ty[i..i + 1]
+            if ch == "(" {
+                depth += 1
+            }
+            if ch == ")" {
+                if depth == 0 {
+                    close = i
+                    i = ty.len()
+                    continue
+                }
+                depth -= 1
+            }
+            i += 1
+        }
+        if close < 0 {
+            return c_type(Some(ty), user_types) + " " + name
+        }
+        let params_s = ty[3..close]
+        let rest = ty[close + 1..ty.len()]
+        var ret_c = "void"
+        if rest.starts_with("->") {
+            ret_c = c_type(Some(rest[2..rest.len()]), user_types)
+        }
+        let parts = str_split(params_s, ",")
+        var cargs: Vec<String> = []
+        for p in parts {
+            if p != "" {
+                cargs.push(c_type(Some(p), user_types))
+            }
+        }
+        return ret_c + " (*" + name + ")(" + join(cargs, ", ") + ")"
+    }
+    return c_type(Some(ty), user_types) + " " + name
+}
+
+
+// FFI(extern)参数声明: i32 保持 C int(ABI 兼容), 其余同 c_param_decl
+// (Aine 内部整数已在 64 位域统一, 但 extern 边界必须匹配 C 调用约定)
+fn c_param_decl_ffi(ty: String, name: String, user_types: Vec<String>) -> String {
+    if ty == "i32" {
+        return "int " + name
+    }
+    return c_param_decl(ty, name, user_types)
+}
+
+
+fn variant_owner(name: String, vnames: Vec<String>, vowners: Vec<String>) -> Option<String> {
+    var idx = 0
+    for vn in vnames {
+        if vn == name {
+            return Some(vowners[idx])
+        }
+        idx += 1
+    }
+    return None
+}
+
+
+// 第 idx 个函数的第 ai 个参数类型
+fn fn_param_ty(idx: i32, ai: i32, fptypes: Vec<String>) -> String {
+    if idx >= fptypes.len() {
+        return ""
+    }
+    let cur = fptypes[idx]
+    let parts = str_split(cur, ",")
+    if ai < parts.len() {
+        return parts[ai]
+    }
+    return ""
+}
+
+
+fn fn_return(name: String, fnames: Vec<String>, freturns: Vec<String>) -> Option<String> {
+    var idx = 0
+    for f in fnames {
+        if f == name {
+            return Some(freturns[idx])
+        }
+        idx += 1
+    }
+    return None
+}
+
+
+// 递归收集语句块内的变量（含 if/while/for/block/match 嵌套；seed 含函数参数）
+fn var_info_of_stmts(stmts: Vec<Stmt>, all_fnames: Vec<String>, all_freturns: Vec<String>, seed_names: Vec<String>, seed_types: Vec<String>, vfnames: Vec<String>, vftypes: Vec<String>, snames: Vec<String>, sfnames: Vec<String>, sftypes: Vec<String>, evnames: Vec<String>, eowners: Vec<String>) -> VarInfo {
+    var names: Vec<String> = []
+    for sn in seed_names { names.push(sn) }
+    var types: Vec<String> = []
+    for stp in seed_types { types.push(stp) }
+    for st in stmts {
+        match st {
+            SLet(vn, is_mut, ty, init) {
+                // 类型先入表，名字后入表：init 可能引用外层同名变量
+                //（`var i = i` 影子惯用法），避免查到尚未定型的待定义绑定
+                match ty {
+                    Some(t2) {
+                        types.push(t2)
+                        names.push(vn)
+                    }
+                    None {
+                        match init {
+                            ECall(callee2, args2) {
+                                // 普通调用：返回类型；方法调用：method_ret
+                                var okt = "infer"
+                                match callee2 {
+                                    EIdent(fname2) {
+                                        // 变体构造调用 → 所属枚举类型
+                                        let vown2 = variant_owner(fname2, evnames, eowners)
+                                        match vown2 {
+                                            Some(o2) { okt = o2 }
+                                            None {}
+                                        }
+                                        if fname2 == "read_file" || fname2 == "al_strdup_lit" || fname2 == "get_text" {
+                                            // 内建 read_file / al_strdup_lit → String
+                                            okt = "String"
+                                        } else {
+                                            let frt = fn_return(fname2, all_fnames, all_freturns)
+                                            match frt {
+                                                Some(ftv) { okt = ftv }
+                                                None {}
+                                            }
+                                        }
+                                    }
+                                    EField(ib, mname2) {
+                                        if mname2 == "get" {
+                                            // m.get(k) → Option<V>(Map 专属; Vec.get 与解释器
+                                            // 一致返回裸元素, 不推断 Option)
+                                            let mbt = base_type(ib, names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                                            match mbt {
+                                                Some(mt) {
+                                                    if mt.starts_with("Map<") { okt = "Option<" + second_type_arg(mt) + ">" }
+                                                    else if mt.starts_with("Vec<") { okt = first_type_arg(mt) }
+                                                }
+                                                None {}
+                                            }
+                                        } else if mname2 == "values" {
+                                            // m.values() → Vec<V>
+                                            let mbt = base_type(ib, names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                                            match mbt {
+                                                Some(mt) {
+                                                    if mt.starts_with("Map<") { okt = "Vec<" + second_type_arg(mt) + ">" }
+                                                }
+                                                None {}
+                                            }
+                                            if okt == "infer" { okt = method_ret(mname2, args2.len()) }
+                                        } else if mname2 == "keys" {
+                                            // m.keys() → Vec<String>
+                                            let mbt = base_type(ib, names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                                            match mbt {
+                                                Some(mt) {
+                                                    if mt.starts_with("Map<") { okt = "Vec<String>" }
+                                                }
+                                                None {}
+                                            }
+                                            if okt == "infer" { okt = method_ret(mname2, args2.len()) }
+                                        } else {
+                                            if mname2 == "push" || mname2 == "insert" || mname2 == "remove" || mname2 == "concat" {
+                                                // 返回接收者自身 → Vec
+                                                okt = "Vec<infer>"
+                                            } else {
+                                                okt = method_ret(mname2, args2.len())
+                                            }
+                                        }
+                                    }
+                                    _ {}
+                                }
+                                types.push(okt)
+                            }
+                            ETry(inner) {
+                                // ? 解包：Result<T, E> → T
+                                var okt = "infer"
+                                match inner {
+                                    ECall(callee2, args2) {
+                                        match callee2 {
+                                            EIdent(fname2) {
+                                                let frt = fn_return(fname2, all_fnames, all_freturns)
+                                                match frt {
+                                                    Some(ftv) {
+                                                        if ftv.starts_with("Result<") || ftv.starts_with("Option<") {
+                                                            okt = first_type_arg(ftv)
+                                                        } else {
+                                                            okt = ftv
+                                                        }
+                                                    }
+                                                    None {}
+                                                }
+                                            }
+                                            _ {}
+                                        }
+                                    }
+                                    _ {}
+                                }
+                                types.push(okt)
+                            }
+                            EField(fb2, ff2) {
+                                // 字段访问初始化: base 结构体字段类型
+                                var okt = "infer"
+                                let bt2 = base_type(fb2, names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                                match bt2 {
+                                    Some(t2) {
+                                        let ft2 = struct_field_ty(t2, ff2, snames, sfnames, sftypes)
+                                        match ft2 {
+                                            Some(ftv2) { okt = ftv2 }
+                                            None {}
+                                        }
+                                    }
+                                    None {}
+                                }
+                                types.push(okt)
+                            }
+                            EIndex(b2, idx2) {
+                                match idx2 {
+                                    ERange(a2, h2) { types.push("String") }
+                                    _ {
+                                        // Vec<T>[i] → T；String[i] → String(D15 字符语义)
+                                        match b2 {
+                                            EIdent(bn2) {
+                                                // 内建全局 cli_args[i] → String
+                                                if bn2 == "cli_args" {
+                                                    types.push("String")
+                                                } else {
+                                                    let bt = var_type(bn2, names, types)
+                                                    match bt {
+                                                        Some(t2) {
+                                                            if t2.starts_with("Vec<") { types.push(first_type_arg(t2)) }
+                                                            else if t2 == "String" { types.push("String") }
+                                                            else { types.push("char") }
+                                                        }
+                                                        None { types.push("char") }
+                                                    }
+                                                }
+                                            }
+                                            EField(fb, fname2) {
+                                                // v.fields[i] → 结构体 Vec 字段的元素类型；String 字段单索引 → String
+                                                let bt = base_type(fb, names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                                                match bt {
+                                                    Some(t) {
+                                                        let ft = struct_field_ty(t, fname2, snames, sfnames, sftypes)
+                                                        match ft {
+                                                            Some(ftv) {
+                                                                if ftv.starts_with("Vec<") { types.push(first_type_arg(ftv)) }
+                                                                else if ftv == "String" { types.push("String") }
+                                                                else { types.push("char") }
+                                                            }
+                                                            None { types.push("char") }
+                                                        }
+                                                    }
+                                                    None { types.push("char") }
+                                                }
+                                            }
+                                            _ { types.push("char") }
+                                        }
+                                    }
+                                }
+                            }
+                            EStr(s2) { types.push("String") }
+                            EVec(items) {
+                                // 数组字面量：元素类型从首项推断 → Vec<T>
+                                if items.len() > 0 {
+                                    let et = elem_expr_type(items[0], names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                                    types.push("Vec<" + et + ">")
+                                } else {
+                                    // 空数组元素类型未知：保持 infer（push 时按实参回退）
+                                    types.push("infer")
+                                }
+                            }
+                            EStruct(ty0, _) { types.push(ty0) }
+                            EMatch(mscrut0, marms0) {
+                                // match 表达式结果：Option/Result scrut → 载荷类型
+                                let st0 = base_type(mscrut0, names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                                match st0 {
+                                    Some(t0) {
+                                        if t0.starts_with("Option<") || t0.starts_with("Result<") {
+                                            types.push(first_type_arg(t0))
+                                        } else {
+                                            types.push("infer")
+                                        }
+                                    }
+                                    None { types.push("infer") }
+                                }
+                            }
+                            EIdent(n2) {
+                                // 内建全局 cli_args → Vec<String>（发射层已有索引特判）
+                                if n2 == "cli_args" {
+                                    types.push("Vec<String>")
+                                } else {
+                                    let vt2 = var_type(n2, names, types)
+                                    match vt2 {
+                                        Some(t2) { types.push(t2) }
+                                        None {
+                                            // 裸变体标识符(如 let k = MkText)→ 所属枚举类型
+                                            // (此前推 infer → Some(k) 退 Option<infer> → == 分派丢 al_eq)
+                                            if n2 == "true" || n2 == "false" {
+                                                // bool 字面量在 AST 中为 EIdent — 先于裸变体兜底
+                                                types.push("bool")
+                                            } else {
+                                                match variant_owner(n2, evnames, eowners) {
+                                                    Some(o2) { types.push(o2) }
+                                                    None { types.push("infer") }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            EIdent(n3) {
+                                let vown3 = variant_owner(n3, evnames, eowners)
+                                match vown3 {
+                                    Some(o3) { types.push(o3) }
+                                    None { types.push("infer") }
+                                }
+                            }
+                            EInt(n3) { types.push("i32") }
+                            EFloat(f3) { types.push("f64") }
+                            EStruct(sn3, _sf3) {
+                                // px_probe 首曝: 结构体字面量初始化推 infer → p.x + p.y
+                                // 裸 %s 段错误; 字段链(EField 臂 + struct_field_ty)依赖此类型入表
+                                types.push(sn3)
+                            }
+                            EIf(cond3, then3, _e3) {
+                                // px_probe 首曝: if 表达式赋值推 infer → print 裸 %s 段错误
+                                let bt3 = block_tail_expr(then3)
+                                match bt3 {
+                                    Some(te3) { types.push(expr_num_hint(te3, names, types, all_fnames, all_freturns, snames, sfnames, sftypes)) }
+                                    None { types.push("infer") }
+                                }
+                            }
+                            EBin(op2, l2, r2) {
+                                // 比较运算产生 bool（==/!=/</>/<=/>=）
+                                var is_cmp = false
+                                if op2 == "==" { is_cmp = true }
+                                if op2 == "!=" { is_cmp = true }
+                                if op2 == "<" { is_cmp = true }
+                                if op2 == ">" { is_cmp = true }
+                                if op2 == "<=" { is_cmp = true }
+                                if op2 == ">=" { is_cmp = true }
+                                if is_cmp {
+                                    types.push("bool")
+                                } else {
+                                    // 算术: SD-1 64 位域 — 整数族 → i64, f32 → f64
+                                    let hint2 = expr_num_hint(EBin(op2, l2, r2), names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                                    if hint2 == "i32" || hint2 == "i64" || hint2 == "u8" || hint2 == "u16" || hint2 == "u32" || hint2 == "u64" || hint2 == "usize" {
+                                        types.push("i64")
+                                    } else if hint2 == "f64" || hint2 == "f32" {
+                                        types.push("f64")
+                                    } else if expr_is_string(l2, r2, names, types, all_fnames, all_freturns, snames, sfnames, sftypes) || expr_is_string(r2, l2, names, types, all_fnames, all_freturns, snames, sfnames, sftypes) {
+                                        // 字符串拼接 → String(let s = "a" + "b" 曾推 infer,
+                                        // s.len() 发射走字段兜底 .len 于 char* = 编译错; px_probe 首曝)
+                                        types.push("String")
+                                    } else {
+                                        types.push("infer")
+                                    }
+                                }
+                            }
+                            _ { types.push("infer") }
+                        }
+                        names.push(vn)
+                    }
+                }
+            }
+            SFor(vn, iter, body2) {
+                names.push(vn)
+                // 循环变量类型：Vec<T> → T；String → String(D15 字符语义, 单字符 String)；
+                // EField(v.fields) → 字段类型；区间 → i32
+                var et = "String"
+                match iter {
+                    EIdent(iv) {
+                        let vt = var_type(iv, names, types)
+                        match vt {
+                            Some(t) {
+                                if t.starts_with("Vec<") {
+                                    et = first_type_arg(t)
+                                }
+                            }
+                            None {}
+                        }
+                    }
+                    EField(ib, fname) {
+                        let bt = base_type(ib, names, types, all_fnames, all_freturns, snames, sfnames, sftypes)
+                        match bt {
+                            Some(t) {
+                                let ft = struct_field_ty(t, fname, snames, sfnames, sftypes)
+                                match ft {
+                                    Some(ftv) {
+                                        if ftv.starts_with("Vec<") {
+                                            et = first_type_arg(ftv)
+                                        } else {
+                                            et = ftv
+                                        }
+                                    }
+                                    None {}
+                                }
+                            }
+                            None {}
+                        }
+                    }
+                    ERange(_, _) { et = "i32" }
+                    _ {}
+                }
+                types.push(et)
+                let sub = var_info_of_stmts(body2, all_fnames, all_freturns, names, types, vfnames, vftypes, snames, sfnames, sftypes, evnames, eowners)
+                names = sub.names
+                types = sub.types
+            }
+            SIf(_, then_s, else_s) {
+                let sub = var_info_of_stmts(then_s, all_fnames, all_freturns, names, types, vfnames, vftypes, snames, sfnames, sftypes, evnames, eowners)
+                names = sub.names
+                types = sub.types
+                let sub2 = var_info_of_stmts(else_s, all_fnames, all_freturns, names, types, vfnames, vftypes, snames, sfnames, sftypes, evnames, eowners)
+                names = sub2.names
+                types = sub2.types
+            }
+            SWhile(_, body_s) {
+                let sub = var_info_of_stmts(body_s, all_fnames, all_freturns, names, types, vfnames, vftypes, snames, sfnames, sftypes, evnames, eowners)
+                names = sub.names
+                types = sub.types
+            }
+            SBlock(stmts2) {
+                let sub = var_info_of_stmts(stmts2, all_fnames, all_freturns, names, types, vfnames, vftypes, snames, sfnames, sftypes, evnames, eowners)
+                names = sub.names
+                types = sub.types
+            }
+            SMatch(mscrut, arms) {
+                // scrut 的 Option/Result 载荷类型（Some(x) 绑定用）
+                var opt_payload = ""
+                match mscrut {
+                    EIdent(mi) {
+                        let vt = var_type(mi, names, types)
+                        match vt {
+                            Some(t) {
+                                if t.starts_with("Option<") || t.starts_with("Result<") {
+                                    opt_payload = first_type_arg(t)
+                                }
+                            }
+                            None {}
+                        }
+                    }
+                    _ {}
+                }
+                for arm in arms {
+                    // 收集模式绑定类型（按枚举变体字段表）
+                    let binds = pat_binds(arm.pat)
+                    let ctors = pat_ctors(arm.pat)
+                    let nl2 = ctors.len()
+                    for bi in 0..binds.len() {
+                        let bname = binds[bi]
+                        if nl2 > 0 {
+                            let last_ctor = ctors[nl2 - 1]
+                            if last_ctor == "Some" || last_ctor == "Ok" {
+                                if opt_payload.len() > 0 {
+                                    names.push(bname)
+                                    types.push(opt_payload)
+                                }
+                            } else {
+                                let path = pat_bind_path(arm.pat, bname)
+                                let idxs = str_split(path, ",")
+                                // 绑定位置 = 路径末段（嵌套变体模式下路径短于 ctor 深度）
+                                let last_idx = idxs[idxs.len() - 1]
+                                let ft = enum_field_ty(last_ctor, last_idx, vfnames, vftypes)
+                                match ft {
+                                    Some(ftv) {
+                                        names.push(bname)
+                                        types.push(ftv)
+                                    }
+                                    None {}
+                                }
+                            }
+                        }
+                    }
+                    let sub = var_info_of_stmts([arm.body], all_fnames, all_freturns, names, types, vfnames, vftypes, snames, sfnames, sftypes, evnames, eowners)
+                    names = sub.names
+                    types = sub.types
+                }
+            }
+            _ {}
+        }
+    }
+    return VarInfo { names: names types: types }
+}
+
+
+fn var_type(name: String, vnames: Vec<String>, vtypes: Vec<String>) -> Option<String> {
+    // 同名重声明(遮蔽)取最后一条 — 配合语句级前缀表实现位置敏感解析
+    var idx = 0
+    var hit = 0 - 1
+    for vn in vnames {
+        if vn == name {
+            hit = idx
+        }
+        idx += 1
+    }
+    if hit >= 0 {
+        return Some(vtypes[hit])
+    }
+    return None
+}
+
+
+fn is_variant_name(name: String) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    let c = name[0]
+    return c >= "A" && c <= "Z"
+}
+
+
+// block tail expr for if-expression codegen
+fn block_tail_expr(stmts: Vec<Stmt>) -> Option<Expr> {
+    if stmts.len() == 0 {
+        return None
+    }
+    let last = stmts[stmts.len() - 1]
+    match last {
+        SExpr(e) { return Some(e) }
+        SReturn(e) { return Some(e) }
+        _ { return None }
+    }
+}
+
+
+// element size for push: struct literal -> sizeof(struct T); else sizeof(int)
+fn arg_elem_size(e: Expr, user_types: Vec<String>, vnames: Vec<String>, vowners: Vec<String>, varnames: Vec<String>, vartypes: Vec<String>, fnames: Vec<String>, freturns: Vec<String>, snames: Vec<String>, sfnames: Vec<String>, sftypes: Vec<String>) -> String {
+    match e {
+        EStruct(ty, fields) { return "sizeof(struct " + ty + ")" }
+        ECall(cf, cargs) {
+            match cf {
+                EIdent(cfn) {
+                    // Some/Ok/None → al_opt 载荷;用户变体构造 → 枚举 struct
+                    if cfn == "Some" || cfn == "Ok" || cfn == "None" { return "sizeof(al_opt)" }
+                    match variant_owner(cfn, vnames, vowners) {
+                        Some(o) { return "sizeof(struct " + o + ")" }
+                        None {}
+                    }
+                }
+                _ {}
+            }
+            return "sizeof(int)"
+        }
+        EIdent(n2) {
+            // 标识符实参 → 按变量类型;裸变体 → 枚举 struct
+            let bt = var_type(n2, varnames, vartypes)
+            match bt {
+                Some(t2) {
+                    if t2 == "String" { return "sizeof(char*)" }
+                    if t2 == "i32" { return "sizeof(long long)" }
+                    if t2 == "f64" { return "sizeof(double)" }
+                    if t2.starts_with("Vec<") { return "sizeof(al_vec)" }
+                    if t2.starts_with("Option<") || t2.starts_with("Result<") { return "sizeof(al_opt)" }
+                    if contains_str(user_types, t2) { return "sizeof(struct " + t2 + ")" }
+                    return "sizeof(int)"
+                }
+                None {
+                    match variant_owner(n2, vnames, vowners) {
+                        Some(o) { return "sizeof(struct " + o + ")" }
+                        None { return "sizeof(int)" }
+                    }
+                }
+            }
+        }
+        EField(b2, fname2) {
+            // r.stmt 等字段实参 → 按字段类型
+            let bt = base_type(b2, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+            match bt {
+                Some(t2) {
+                    let ft = struct_field_ty(t2, fname2, snames, sfnames, sftypes)
+                    match ft {
+                        Some(ftv) {
+                            if ftv == "String" { return "sizeof(char*)" }
+                            if ftv == "i32" { return "sizeof(int)" }
+                            if ftv == "f64" { return "sizeof(double)" }
+                            if ftv.starts_with("Option<") || ftv.starts_with("Result<") { return "sizeof(al_opt)" }
+                            if contains_str(user_types, ftv) { return "sizeof(struct " + ftv + ")" }
+                            return "sizeof(int)"
+                        }
+                        None { return "sizeof(int)" }
+                    }
+                }
+                None { return "sizeof(int)" }
+            }
+        }
+        _ { return "sizeof(int)" }
+    }
+}
+
+
+// is expression a String? (EStr literal, or EIdent with String type)
+fn expr_is_string(e: Expr, other: Expr, varnames: Vec<String>, vartypes: Vec<String>, fnames: Vec<String>, freturns: Vec<String>, snames: Vec<String>, sfnames: Vec<String>, sftypes: Vec<String>) -> bool {
+    match e {
+        EStr(s) { return true }
+        // s[i] String 单索引 → D15 字符语义: 产单字符 String(比较走 strcmp)
+        // xs[i] Vec<String> 元素 → String(此前漏判 → == 发指针比较恒 false)
+        EIndex(b2, idx2) {
+            match idx2 {
+                ERange(_, _) { return true }
+                _ {
+                    let bt = base_type(b2, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+                    match bt {
+                        Some(t2) {
+                            if t2 == "String" { return true }
+                            if t2.starts_with("Vec<") { return first_type_arg(t2) == "String" }
+                            return false
+                        }
+                        None { return false }
+                    }
+                }
+            }
+        }
+        EIdent(n) {
+            let vt = var_type(n, varnames, vartypes)
+            match vt {
+                Some(t) {
+                    if t == "String" {
+                        return true
+                    }
+                    // infer 类型：仅当对方是字符串字面量时视为 String
+                    if t == "infer" {
+                        match other {
+                            EStr(s2) { return true }
+                            _ { return false }
+                        }
+                    }
+                    return false
+                }
+                None {
+                    // 类型未知（循环内 let）：若对方是字符串字面量 → 视为 String
+                    match other {
+                        EStr(s2) { return true }
+                        _ { return false }
+                    }
+                }
+            }
+        }
+        EBin(op2, l2, r2) {
+            if op2 == "+" {
+                return expr_is_string(l2, r2, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes) || expr_is_string(r2, l2, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+            }
+            return false
+        }
+        ECall(callee2, args2) {
+            match callee2 {
+                EIdent(fname2) {
+                    let fr = fn_return(fname2, fnames, freturns)
+                    match fr {
+                        Some(rt) { return rt == "String" }
+                        None { return false }
+                    }
+                }
+                _ { return false }
+            }
+        }
+        EField(b2, fname2) {
+            // base 可为 EIdent 或 EIndex（如 tokens[i].text）
+            let bt = base_type(b2, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+            match bt {
+                Some(t2) {
+                    let ft = struct_field_ty(t2, fname2, snames, sfnames, sftypes)
+                    match ft {
+                        Some(ftv) { return ftv == "String" }
+                        None { return false }
+                    }
+                }
+                None { return false }
+            }
+        }
+        EIndex(b4, idx4) {
+            // 字符串切片 s[a..b] → String；Vec<String>[i] → String（单索引）
+            match idx4 {
+                ERange(_, _) { return true }
+                _ {
+                    // 内建全局 cli_args[i] → String
+                    var is_cliargs = false
+                    match b4 {
+                        EIdent(bn4) {
+                            if bn4 == "cli_args" { is_cliargs = true }
+                        }
+                        _ {}
+                    }
+                    if is_cliargs {
+                        return true
+                    }
+                    let bt = base_type(b4, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+                    match bt {
+                        Some(t) {
+                            if t.starts_with("Vec<") {
+                                return first_type_arg(t) == "String"
+                            }
+                            return false
+                        }
+                        None { return false }
+                    }
+                }
+            }
+        }
+        _ { return false }
+    }
+}
+
+
+fn variant_ident(e: Expr) -> Option<String> {
+    match e {
+        EIdent(n) {
+            if is_variant_name(n) {
+                return Some(n)
+            }
+            return None
+        }
+        _ { return None }
+    }
+}
+
+
+fn is_1char_str(e: Expr) -> bool {
+    match e {
+        EStr(s) { return s.len() == 1 }
+        _ { return false }
+    }
+}
+
+
+fn is_char_typed(e: Expr, varnames: Vec<String>, vartypes: Vec<String>) -> bool {
+    match e {
+        EIdent(n) {
+            let vt = var_type(n, varnames, vartypes)
+            match vt {
+                Some(t) {
+                    if t == "char" {
+                        return true
+                    }
+                    return false
+                }
+                None { return false }
+            }
+        }
+        // src[i]（String 单索引）→ D15 字符语义: 产单字符 String(al_char_at), 非 C char
+        EIndex(b, idx) {
+            match idx {
+                ERange(_, _) { return false }
+                _ {
+                    match b {
+                        EIdent(bn) {
+                            let bt = var_type(bn, varnames, vartypes)
+                            match bt {
+                                Some(t) { return t == "char" }
+                                None { return false }
+                            }
+                        }
+                        _ { return false }
+                    }
+                }
+            }
+        }
+        _ { return false }
+    }
+}
+
+
+// base variable type of an expression (EIdent -> var_type lookup)
+fn base_type(e: Expr, varnames: Vec<String>, vartypes: Vec<String>, fnames: Vec<String>, freturns: Vec<String>, snames: Vec<String>, sfnames: Vec<String>, sftypes: Vec<String>) -> Option<String> {
+    match e {
+        EIdent(n) { return var_type(n, varnames, vartypes) }
+        ECall(callee, args) {
+            match callee {
+                EIdent(fname) {
+                    // 变体构造调用: Some(x)/Ok(x) → Option<typeof(x)>
+                    if fname == "Some" || fname == "Ok" {
+                        if args.len() == 1 {
+                            let at = base_type(args[0], varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+                            match at {
+                                Some(atv) { return Some("Option<" + atv + ">") }
+                                None { return None }
+                            }
+                        }
+                        return None
+                    }
+                    return fn_return(fname, fnames, freturns)
+                }
+                EField(ib, mname) {
+                    // get 分派先于 method_ret: SD-9 统一缺失值模型 —
+                    // Map.get → Option<V>, Vec.get → Option<T>
+                    if mname == "get" {
+                        let gb = base_type(ib, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+                        match gb {
+                            Some(gt) {
+                                if gt.starts_with("Map<") { return Some("Option<" + second_type_arg(gt) + ">") }
+                                if gt.starts_with("Vec<") { return Some("Option<" + first_type_arg(gt) + ">") }
+                            }
+                            None {}
+                        }
+                        return None
+                    }
+                    // 方法调用 → method_ret(仅具体类型; 裸 Vec/Option/infer 不作数)
+                    let mr = method_ret(mname, args.len())
+                    if mr == "infer" || mr == "()" || mr == "" || mr == "Vec" || mr == "Option" || mr == "Map" {
+                        return None
+                    }
+                    return Some(mr)
+                }
+                _ { return None }
+            }
+        }
+        EField(b2, fname2) {
+            // 结构体字段类型（snames/sfnames/sftypes 缺失时返回 None）
+            match b2 {
+                EIdent(bn2) {
+                    let bt = var_type(bn2, varnames, vartypes)
+                    match bt {
+                        Some(t2) {
+                            let ft = struct_field_ty(t2, fname2, snames, sfnames, sftypes)
+                            match ft {
+                                Some(ftv) { return Some(ftv) }
+                                None { return None }
+                            }
+                        }
+                        None { return None }
+                    }
+                }
+                _ { return None }
+            }
+        }
+        EIndex(b3, idx3) {
+            // Vec<T>[i] → T; String[i] → String(D15 字符语义, 单字符产 String)
+            let bt = base_type(b3, varnames, vartypes, fnames, freturns, snames, sfnames, sftypes)
+            match bt {
+                Some(t) {
+                    if t.starts_with("Vec<") {
+                        return Some(first_type_arg(t))
+                    }
+                    if t == "String" {
+                        return Some("String")
+                    }
+                    return None
+                }
+                None { return None }
+            }
+        }
+        _ { return None }
+    }
+}
+
+
+fn first_ident(pat: String) -> String {
+    var out = ""
+    for c in pat {
+        if c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c == "_" {
+            out = out + c
+        } else {
+            break
+        }
+    }
+    return out
+}
+
+
+fn pat_bindings(pat: String) -> Vec<String> {
+    var out: Vec<String> = []
+    var cur = ""
+    var in_paren = false
+    for c in pat {
+        if c == "(" {
+            in_paren = true
+            continue
+        }
+        if c == ")" {
+            if cur.len() > 0 {
+                out.push(cur)
+                cur = ""
+            }
+            in_paren = false
+            continue
+        }
+        if in_paren {
+            if c == "," {
+                if cur.len() > 0 {
+                    out.push(cur)
+                    cur = ""
+                }
+            } else if c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "_" {
+                cur = cur + c
+            }
+        }
+    }
+    return out
+}
+
+
+fn bind_index(pat: String, name: String) -> String {
+    let binds = pat_bindings(pat)
+    var idx = 0
+    for b in binds {
+        if b == name {
+            return f"{idx}"
+        }
+        idx += 1
+    }
+    return "0"
+}
+
+
+// 未注解全局变量的字面量初值推断（最小覆盖）:
+// EStr→String, EInt→i32, EFloat→f64, true/false→bool; 其余(调用/Vec/复杂)保持 None→infer
+fn global_lit_type(init: Expr) -> Option<String> {
+    match init {
+        EStr(_) { return Some("String") }
+        EInt(_) { return Some("i32") }
+        EFloat(_) { return Some("f64") }
+        EVec(items) {
+            // 首元素细推元素类型(空/未知 → infer); 供全局声明(al_vec)与
+            // print 索引分派(%s/%d)两处消费
+            if items.len() > 0 {
+                match items[0] {
+                    EStr(_) { return Some("Vec<String>") }
+                    EFloat(_) { return Some("Vec<f64>") }
+                    EInt(_) { return Some("Vec<i32>") }
+                    _ {}
+                }
+            }
+            return Some("Vec<infer>")
+        }
+        EStruct(t0, _) { return Some(t0) }
+        ECall(cf, _) {
+            match cf {
+                EIdent(fn0) {
+                    if fn0 == "Some" || fn0 == "Ok" || fn0 == "Err" { return Some("Option<infer>") }
+                }
+                EField(EIdent(bn0), m0) {
+                    if bn0 == "Map" && m0 == "new" { return Some("Map") }
+                }
+                _ {}
+            }
+        }
+        EIdent(n) {
+            if n == "true" || n == "false" {
+                return Some("bool")
+            }
+            if n == "None" { return Some("Option<infer>") }
+        }
+        _ {}
+    }
+    return None
+}
+
+// —— 自 transpiler/alee 迁入(alinterp 独立构建需要; 扁平命名空间三处共享) ——
+fn ckw_escape(s: String) -> String {
+    if ckw_is_kw(s) {
+        return s + "_a"
+    }
+    return s
+}
+
+
+fn ckw_is_kw(s: String) -> bool {
+    return s == "inline" || s == "register" || s == "volatile" || s == "auto" || s == "signed" || s == "unsigned" || s == "short" || s == "long" || s == "restrict" || s == "typedef" || s == "union" || s == "switch" || s == "case" || s == "default" || s == "do" || s == "goto" || s == "sizeof" || s == "const" || s == "static" || s == "int" || s == "char" || s == "float" || s == "double" || s == "void"
+}
+
+fn fn_ret_of_fn_type(ft: String) -> String {
+    var k = 0
+    while k + 1 < ft.len() {
+        if ft[k..k + 1] == "-" {
+            if ft[k + 1..k + 2] == ">" {
+                return ft[k + 2..ft.len()]
+            }
+        }
+        k += 1
+    }
+    return ""
+}
+
+// —— ckw 族自 transpiler 迁入(alinterp 独立构建; 扁平共享) ——
+fn ckw_fix_expr(e: Expr) -> Expr {
+    match e {
+        EIdent(n) { return EIdent(ckw_escape(n)) }
+        EField(b, f) { return EField(ckw_fix_expr(b), ckw_escape(f)) }
+        EBin(op, l, r) { return EBin(op, ckw_fix_expr(l), ckw_fix_expr(r)) }
+        EUnary(op, x) { return EUnary(op, ckw_fix_expr(x)) }
+        ECall(c, args) {
+            var na: Vec<Expr> = []
+            for a in args { na.push(ckw_fix_expr(a)) }
+            return ECall(ckw_fix_expr(c), na)
+        }
+        EBlock(ss) { return EBlock(ckw_fix_stmts(ss)) }
+        EVec(items) {
+            var ni: Vec<Expr> = []
+            for it in items { ni.push(ckw_fix_expr(it)) }
+            return EVec(ni)
+        }
+        EStruct(ty, fs) {
+            var nf: Vec<StructField> = []
+            for f in fs {
+                nf.push(StructField { name: ckw_escape(f.name) value: ckw_fix_expr(f.value) })
+            }
+            return EStruct(ty, nf)
+        }
+        ETry(x) { return ETry(ckw_fix_expr(x)) }
+        ERange(a, b) { return ERange(ckw_fix_expr(a), ckw_fix_expr(b)) }
+        EClosure(ps, body) {
+            var np: Vec<Param> = []
+            for p in ps {
+                np.push(Param { name: ckw_escape(p.name) ty: p.ty })
+            }
+            return EClosure(np, ckw_fix_expr(body))
+        }
+        EIndex(b, i) { return EIndex(ckw_fix_expr(b), ckw_fix_expr(i)) }
+        EIf(c, t, f2) { return EIf(ckw_fix_expr(c), ckw_fix_stmts(t), ckw_fix_stmts(f2)) }
+        EMatch(s, arms) {
+            var na2: Vec<MatchArm> = []
+            for arm in arms {
+                // 模式串内绑定名暂不重写(需解析模式串, 后续项)
+                na2.push(MatchArm { pat: arm.pat body: ckw_fix_stmt(arm.body) })
+            }
+            return EMatch(ckw_fix_expr(s), na2)
+        }
+        _ { return e }
+    }
+}
+
+fn ckw_fix_stmt(s: Stmt) -> Stmt {
+    match s {
+        SLet(n, m, ty, init) { return SLet(ckw_escape(n), m, ty, ckw_fix_expr(init)) }
+        SIf(c, a, b) { return SIf(ckw_fix_expr(c), ckw_fix_stmts(a), ckw_fix_stmts(b)) }
+        SWhile(c, b) { return SWhile(ckw_fix_expr(c), ckw_fix_stmts(b)) }
+        SFor(v, it, b) { return SFor(ckw_escape(v), ckw_fix_expr(it), ckw_fix_stmts(b)) }
+        SReturn(x) { return SReturn(ckw_fix_expr(x)) }
+        SExpr(e) { return SExpr(ckw_fix_expr(e)) }
+        SBlock(ss) { return SBlock(ckw_fix_stmts(ss)) }
+        SAssign(n, op, rhs) { return SAssign(ckw_escape(n), op, ckw_fix_expr(rhs)) }
+        SAssignIdx(n, idx, op, rhs) { return SAssignIdx(ckw_escape(n), ckw_fix_expr(idx), op, ckw_fix_expr(rhs)) }
+        SDef(n, ps, ret, b) {
+            var np: Vec<Param> = []
+            for p in ps {
+                np.push(Param { name: ckw_escape(p.name) ty: p.ty })
+            }
+            return SDef(ckw_escape(n), np, ret, ckw_fix_stmts(b))
+        }
+        SStruct(n, fs) {
+            var nf: Vec<Field> = []
+            for f in fs {
+                nf.push(Field { name: ckw_escape(f.name) ty: f.ty })
+            }
+            return SStruct(n, nf)
+        }
+        SImpl(ty, ms) {
+            var nm: Vec<Stmt> = []
+            for m in ms { nm.push(ckw_fix_stmt(m)) }
+            return SImpl(ty, nm)
+        }
+        SMatch(ms, msarms) {
+            var na3: Vec<MatchArm> = []
+            for arm in msarms {
+                na3.push(MatchArm { pat: arm.pat body: ckw_fix_stmt(arm.body) })
+            }
+            return SMatch(ckw_fix_expr(ms), na3)
+        }
+        SGo(det, ss) { return SGo(det, ckw_fix_stmts(ss)) }
+        SUi(ss) { return SUi(ckw_fix_stmts(ss)) }
+        SGlobalVar(n, ty, init) { return SGlobalVar(ckw_escape(n), ty, ckw_fix_expr(init)) }
+        _ { return s }
+    }
+}
+
+fn ckw_fix_stmts(stmts: Vec<Stmt>) -> Vec<Stmt> {
+    var out: Vec<Stmt> = []
+    for s in stmts {
+        out.push(ckw_fix_stmt(s))
+    }
+    return out
+}
+
+fn ckw_fix_program(program: Vec<Stmt>) -> Vec<Stmt> {
+    return ckw_fix_stmts(program)
+}
+
+// 自归档 alee 迁入(Aine 侧解析/推断共用): 表达式数值型提示
+fn expr_num_hint(e: Expr, varnames: Vec<String>, vartypes: Vec<String>, fnames: Vec<String>, freturns: Vec<String>, snames2: Vec<String>, sfnames2: Vec<String>, sftypes2: Vec<String>) -> String {
+    match e {
+        EInt(n) { return "i32" }
+        EFloat(n) { return "f64" }
+        EIdent(nm) {
+            let vt = var_type(nm, varnames, vartypes)
+            match vt {
+                Some(t) { return t }
+                None { return "" }
+            }
+        }
+        ECall(c2, a2) {
+            match c2 {
+                EIdent(fname) {
+                    let fr = fn_return(fname, fnames, freturns)
+                    match fr {
+                        Some(t) { return t }
+                        None {
+                            // fn 类型变量调用（let op = get_op(...); op(x,y)）
+                            let vt = var_type(fname, varnames, vartypes)
+                            match vt {
+                                Some(ft) {
+                                    if ft.starts_with("fn(") {
+                                        var k = 0
+                                        while k + 1 < ft.len() {
+                                            if ft[k..k + 1] == "-" {
+                                                if ft[k + 1..k + 2] == ">" {
+                                                    return ft[k + 2..ft.len()]
+                                                }
+                                            }
+                                            k += 1
+                                        }
+                                    }
+                                    return ""
+                                }
+                                None { return "" }
+                            }
+                        }
+                    }
+                }
+                _ {
+                    // 高阶调用链: get_op(0)(...) → 被调表达式类型 fn(...)->R 取 R
+                    let ct2 = expr_num_hint(c2, varnames, vartypes, fnames, freturns, snames2, sfnames2, sftypes2)
+                    if ct2.starts_with("fn(") { fn_ret_of_fn_type(ct2) }
+                    return ""
+                }
+            }
+        }
+        EField(b2, m2) {
+            if m2 == "len" { return "i32" }
+            // 结构体字段类型(px_probe: p.x + p.y → i32; var_info EStruct 入表后链路可用)
+            let bt9 = base_type(b2, varnames, vartypes, fnames, freturns, snames2, sfnames2, sftypes2)
+            match bt9 {
+                Some(t9) {
+                    let ft9 = struct_field_ty(t9, m2, snames2, sfnames2, sftypes2)
+                    match ft9 {
+                        Some(ftv) { return ftv }
+                        None {}
+                    }
+                }
+                None {}
+            }
+            return ""
+        }
+        EIndex(b2, i2) {
+            let bt = base_type(b2, varnames, vartypes, fnames, freturns, [], [], [])
+            match bt {
+                Some(t) {
+                    if t.starts_with("Vec<") { return first_type_arg(t) }
+                    if t == "String" { return "String" }
+                    if t.starts_with("Map<") { return second_type_arg(t) }
+                    return ""
+                }
+                None { return "" }
+            }
+        }
+        EBin(op, l, r) {
+            if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" || op == "&&" || op == "||" {
+                return "bool"
+            }
+            return expr_num_hint(l, varnames, vartypes, fnames, freturns, snames2, sfnames2, sftypes2)
+        }
+        EUnary(op, x) {
+            if op == "!" { return "bool" }
+            return expr_num_hint(x, varnames, vartypes, fnames, freturns, snames2, sfnames2, sftypes2)
+        }
+        _ { return "" }
+    }
+}

@@ -1,0 +1,761 @@
+// aremit —— Aine → Rust 发射器(M6-A 骨架子集)
+// 验收口径 = 行为等价(宿主解释器 stdout 逐字节), 不追 D16 的字节口味。
+//
+// 注意(Aine 语言约束): f-string 里不能写字面花括号(会开插值), 所以结构化代码
+// 一律用普通字符串拼接构造("{"/"}"), f-string 只用于纯标量插值。
+//
+// M6-A 覆盖: 标量字面量 / let·var / 赋值(含复合) / 四则与比较 / f-string /
+// print / fn 调用 / if·else / while / for..range / return / 块尾表达式。
+// M6-B 再做: struct·enum·match / Vec·Map 方法面 / 闭包 / @global / ? / go / ui / db / http。
+
+struct FnSigs {
+    names: Vec<String>
+    rets: Vec<String>
+    ptypes: Vec<String>
+}
+
+struct EvOut {
+    code: String
+    vn: Vec<String>
+    vt: Vec<String>
+}
+
+fn rs_ty(t: String) -> String {
+    let s = t.trim()
+    if s == "" {
+        return "i64"
+    }
+    if s == "i32" || s == "i64" || s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "usize" {
+        return "i64"
+    }
+    if s == "f32" || s == "f64" {
+        return "f64"
+    }
+    if s == "bool" {
+        return "bool"
+    }
+    if s == "String" || s == "char" {
+        return "String"
+    }
+    return "String"
+}
+
+fn rs_keywords() -> Vec<String> {
+    return ["fn", "let", "var", "match", "type", "impl", "trait", "self", "ref", "move", "box",
+            "loop", "in", "for", "while", "if", "else", "return", "struct", "enum", "use", "mod",
+            "pub", "const", "static", "true", "false", "as", "where", "break", "continue",
+            "await", "async", "dyn", "unsafe", "extern", "crate", "super", "mut"]
+}
+
+// 线性扫描(Vec.contains 在宿主返回 nil, 不可用)
+fn kw_hit(n: String) -> bool {
+    let ks = rs_keywords()
+    var i = 0
+    while i < ks.len() {
+        if ks[i] == n {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn esc(n: String) -> String {
+    if kw_hit(n) {
+        return n + "_r"
+    }
+    return n
+}
+
+fn rs_str_lit(s: String) -> String {
+    var out = "\""
+    for c in s {
+        if c == "\"" {
+            out = out + "\\\""
+        } else if c == "\\" {
+            out = out + "\\\\"
+        } else if c == "\n" {
+            out = out + "\\n"
+        } else if c == "\r" {
+            out = out + "\\r"
+        } else if c == "\t" {
+            out = out + "\\t"
+        } else {
+            out = out + c
+        }
+    }
+    return out + "\""
+}
+
+// format! 字面量: 花括号要成对转义
+fn rs_fmt_lit(s: String) -> String {
+    var out = ""
+    for c in s {
+        if c == "{" {
+            out = out + "{{"
+        } else if c == "}" {
+            out = out + "}}"
+        } else if c == "\"" {
+            out = out + "\\\""
+        } else if c == "\\" {
+            out = out + "\\\\"
+        } else if c == "\n" {
+            out = out + "\\n"
+        } else {
+            out = out + c
+        }
+    }
+    return out
+}
+
+fn is_fstr(s: String) -> bool {
+    if s.len() < 3 {
+        return false
+    }
+    return s[0..2] == "f\"" && s[s.len() - 1..s.len()] == "\""
+}
+
+fn lookup(vn: Vec<String>, vt: Vec<String>, n: String) -> String {
+    var i = vn.len()
+    while i > 0 {
+        i -= 1
+        if vn[i] == n {
+            return vt[i]
+        }
+    }
+    if n == "true" || n == "false" {
+        return "bool"
+    }
+    return "i64"
+}
+
+fn sig_idx(sigs: FnSigs, n: String) -> i32 {
+    var i = 0
+    while i < sigs.names.len() {
+        if sigs.names[i] == n {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn is_fresh(e: Expr) -> bool {
+    match e {
+        EInt(_) { return true }
+        EFloat(_) { return true }
+        EStr(_) { return true }
+        EVec(_) { return true }
+        EUnit { return true }
+        EBin(_, _, _) { return true }
+        EUnary(_, _) { return true }
+        ECall(_, _) { return true }
+        EStruct(_, _) { return true }
+        ERange(_, _) { return true }
+        _ { return false }
+    }
+}
+
+fn needs_clone(t: String) -> bool {
+    if t == "String" {
+        return true
+    }
+    if t.len() >= 4 && t[0..4] == "Vec<" {
+        return true
+    }
+    if t.len() >= 4 && t[0..4] == "Map<" {
+        return true
+    }
+    return false
+}
+
+fn infer(e: Expr, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
+    match e {
+        EInt(_) { return "i64" }
+        EFloat(_) { return "f64" }
+        EStr(_) { return "String" }
+        EIdent(n) { return lookup(vn, vt, n) }
+        EUnary(op, x) {
+            if op == "!" {
+                return "bool"
+            }
+            return infer(x, vn, vt, sigs)
+        }
+        EBin(op, l, r) {
+            if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+                return "bool"
+            }
+            if op == "&&" || op == "||" {
+                return "bool"
+            }
+            let lt = infer(l, vn, vt, sigs)
+            let rt = infer(r, vn, vt, sigs)
+            if op == "+" && (lt == "String" || rt == "String") {
+                return "String"
+            }
+            if lt == "f64" || rt == "f64" {
+                return "f64"
+            }
+            return "i64"
+        }
+        ECall(callee, _args) {
+            match callee {
+                EIdent(n) {
+                    let ix = sig_idx(sigs, n)
+                    if ix >= 0 {
+                        return sigs.rets[ix]
+                    }
+                    return "i64"
+                }
+                _ { return "i64" }
+            }
+        }
+        _ { return "i64" }
+    }
+}
+
+fn ev(e: Expr, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
+    let t = infer(e, vn, vt, sigs)
+    return ev_t(e, vn, vt, sigs, t)
+}
+
+fn ev_t(e: Expr, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs, t: String) -> String {
+    match e {
+        EInt(n) { return f"{n}i64" }
+        EFloat(nf) { return f"({nf} as f64)" }
+        EStr(s) {
+            if is_fstr(s) {
+                return fstr_rs(s, vn, vt, sigs)
+            }
+            return rs_str_lit(s) + ".to_string()"
+        }
+        EIdent(n) {
+            if n == "true" {
+                return "true"
+            }
+            if n == "false" {
+                return "false"
+            }
+            let base = esc(n)
+            if needs_clone(t) {
+                return base + ""
+            }
+            return base
+        }
+        EBin(op, l, r) {
+            let lt = infer(l, vn, vt, sigs)
+            let rt = infer(r, vn, vt, sigs)
+            let ls = ev(l, vn, vt, sigs)
+            let rs = ev(r, vn, vt, sigs)
+            if op == "+" && lt == "String" && rt == "String" {
+                return f"__strcat(&{ls}, &{rs})"
+            }
+            if op == "+" && (lt == "String" || rt == "String") {
+                return f"format!(\"{{}}{{}}\", ({ls}).__disp(), ({rs}).__disp())"
+            }
+            if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+                return f"(({ls}) {op} ({rs}))"
+            }
+            if op == "&&" || op == "||" {
+                return f"(({ls}) {op} ({rs}))"
+            }
+            if lt == "f64" || rt == "f64" {
+                var lf = f"({ls})"
+                if lt != "f64" {
+                    lf = f"(({ls}) as f64)"
+                }
+                var rf = f"({rs})"
+                if rt != "f64" {
+                    rf = f"(({rs}) as f64)"
+                }
+                return f"({lf} {op} {rf})"
+            }
+            if op == "+" {
+                return f"__add({ls}, {rs})"
+            }
+            if op == "-" {
+                return f"__sub({ls}, {rs})"
+            }
+            if op == "*" {
+                return f"__mul({ls}, {rs})"
+            }
+            if op == "/" {
+                return f"__div({ls}, {rs})"
+            }
+            if op == "%" {
+                return f"__rem({ls}, {rs})"
+            }
+            return f"(({ls}) {op} ({rs}))"
+        }
+        EUnary(op, x) {
+            let xt = infer(x, vn, vt, sigs)
+            let xs = ev(x, vn, vt, sigs)
+            if op == "-" {
+                if xt == "f64" {
+                    return f"(-({xs}))"
+                }
+                return f"__neg({xs})"
+            }
+            if op == "!" {
+                return f"(!({xs}))"
+            }
+            return xs
+        }
+        ECall(callee, args) {
+            match callee {
+                EIdent(fname) {
+                    if fname == "print" {
+                        if args.len() > 0 {
+                            return ev(args[0], vn, vt, sigs) + ".__disp()"
+                        }
+                        return "String::new()"
+                    }
+                    var as: Vec<String> = []
+                    for a in args {
+                        as.push(ev(a, vn, vt, sigs))
+                    }
+                    return f"{esc(fname)}({join(as, \", \")})"
+                }
+                _ {
+                    var as: Vec<String> = []
+                    for a in args {
+                        as.push(ev(a, vn, vt, sigs))
+                    }
+                    return f"(({}))"
+                }
+            }
+        }
+        EVec(items) {
+            var as: Vec<String> = []
+            for it in items {
+                as.push(ev(it, vn, vt, sigs))
+            }
+            return f"vec![{join(as, \", \")}]"
+        }
+        EUnit { return "()" }
+        EBlock(stmts) {
+            let bo = block_stmts(stmts, "            ", vn, vt, sigs)
+            return block_expr(bo.code)
+        }
+        _ {
+            return "()"
+        }
+    }
+}
+
+// 语句块作表达式: { ...; value } —— M6-A 只在必要处用
+fn block_expr(inner: String) -> String {
+    return "{ " + inner + " }"
+}
+
+// f-string: 按花括号深度配对拆段
+fn fstr_rs(s: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
+    let body = s[2..s.len() - 1]
+    var fmt = ""
+    var args: Vec<String> = []
+    var cur = ""
+    var in_expr = false
+    var depth = 0
+    for c in body {
+        if in_expr {
+            if c == "{" {
+                depth = depth + 1
+                cur = cur + c
+            } else if c == "}" {
+                if depth == 0 {
+                    args.push(cur)
+                    fmt = fmt + "{}"
+                    cur = ""
+                    in_expr = false
+                } else {
+                    depth = depth - 1
+                    cur = cur + c
+                }
+            } else {
+                cur = cur + c
+            }
+        } else {
+            if c == "{" {
+                in_expr = true
+                cur = ""
+            } else if c == "}" {
+                fmt = fmt + "}}"
+            } else {
+                fmt = fmt + c
+            }
+        }
+    }
+    if args.len() == 0 {
+        return rs_str_lit(fmt) + ".to_string()"
+    }
+    var as: Vec<String> = []
+    for a in args {
+        as.push(fstr_arg(a, vn, vt, sigs))
+    }
+    var out = "format!(" + rs_str_lit(fmt)
+    for a in as {
+        out = out + ", " + a
+    }
+    return out + ")"
+}
+
+fn fstr_arg(src: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
+    let toks = tokenize(src)
+    let pr = parse_expr(toks, 0, 0)
+    match pr {
+        Ok(r) {
+            if r.next < toks.len() && toks[r.next].kind == TEof {
+                return "(" + ev(r.value, vn, vt, sigs) + ").__disp()"
+            }
+            return rs_str_lit("{" + src + "}") + ".to_string()"
+        }
+        Err(_) {
+            return rs_str_lit("{" + src + "}") + ".to_string()"
+        }
+    }
+}
+
+// ---- 语句 ----
+
+fn stmt(s: Stmt, pad: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs, tail: bool) -> EvOut {
+    match s {
+        SLet(name, is_mut, ty_opt, init) {
+            var t = ""
+            match ty_opt {
+                Some(ts) { t = rs_ty(ts) }
+                None { t = rs_ty(infer(init, vn, vt, sigs)) }
+            }
+            var init2 = init
+            var noinit = false
+            match init {
+                EIdent(inn) {
+                    if inn == "__noinit__" {
+                        noinit = true
+                        init2 = EInt(0)
+                    }
+                }
+                _ {}
+            }
+            var rhs = ev(init2, vn, vt, sigs)
+            if !noinit && !is_fresh(init2) && needs_clone(t) {
+                rhs = rhs + ""
+            }
+            var kw = "let"
+            if is_mut {
+                kw = "let mut"
+            }
+            var code = f"{pad}{kw} {esc(name)}: {t} = {rhs};"
+            var vn2 = vn
+            var vt2 = vt
+            vn2.push(name)
+            vt2.push(t)
+            return EvOut { code: code  vn: vn2  vt: vt2 }
+        }
+        SExpr(e) {
+            match e {
+                ECall(callee, args) {
+                    match callee {
+                        EIdent(fname) {
+                            if fname == "print" {
+                                return EvOut { code: print_code(args, pad, vn, vt, sigs)  vn: vn  vt: vt }
+                            }
+                            _ {}
+                        }
+                        _ {}
+                    }
+                }
+                _ {}
+            }
+            var code = ""
+            if tail {
+                code = pad + ev(e, vn, vt, sigs)
+            } else {
+                code = pad + ev(e, vn, vt, sigs) + ";"
+            }
+            return EvOut { code: code  vn: vn  vt: vt }
+        }
+        SReturn(e) {
+            match e {
+                EStr(sp) {
+                    if sp == "__return_unit__" {
+                        return EvOut { code: f"{pad}return;"  vn: vn  vt: vt }
+                    }
+                }
+                _ {}
+            }
+            let t = infer(e, vn, vt, sigs)
+            var rhs = ev(e, vn, vt, sigs)
+            if !is_fresh(e) && needs_clone(t) {
+                rhs = rhs + ""
+            }
+            return EvOut { code: f"{pad}return {rhs};"  vn: vn  vt: vt }
+        }
+        SIf(cond, then_s, else_s) {
+            let cs = ev(cond, vn, vt, sigs)
+            let th = block_stmts(then_s, pad + "    ", vn, vt, sigs)
+            var code = pad + "if " + cs + " {" + "\n" + th.code + "\n" + pad + "}"
+            if else_s.len() > 0 {
+                let eb = block_stmts(else_s, pad + "    ", vn, vt, sigs)
+                code = code + " else {" + "\n" + eb.code + "\n" + pad + "}"
+            }
+            return EvOut { code: code  vn: vn  vt: vt }
+        }
+        SWhile(cond, body) {
+            let cs = ev(cond, vn, vt, sigs)
+            let inner = block_stmts(body, pad + "    ", vn, vt, sigs)
+            return EvOut { code: pad + "while " + cs + " {" + "\n" + inner.code + "\n" + pad + "}"  vn: vn  vt: vt }
+        }
+        SFor(name, iter, body) {
+            var head = ""
+            var elem_ty = "i64"
+            match iter {
+                ERange(a, b) {
+                    let as = ev(a, vn, vt, sigs)
+                    let bs = ev(b, vn, vt, sigs)
+                    head = "for " + esc(name) + " in (" + as + ")..(" + bs + ")"
+                    elem_ty = "i64"
+                }
+                _ {
+                    let it = infer(iter, vn, vt, sigs)
+                    let is = ev(iter, vn, vt, sigs)
+                    if it.len() >= 4 && it[0..4] == "Vec<" {
+                        head = "for " + esc(name) + " in " + is + ".iter().cloned()"
+                        elem_ty = it[4..it.len() - 1]
+                    } else if it == "String" {
+                        head = "for " + esc(name) + " in " + is + ".chars().map(|c| c)"
+                        elem_ty = "String"
+                    } else {
+                        head = "for " + esc(name) + " in " + is + ""
+                        elem_ty = "i64"
+                    }
+                }
+            }
+            var vn2 = vn
+            var vt2 = vt
+            vn2.push(name)
+            vt2.push(elem_ty)
+            let inner = block_stmts(body, pad + "    ", vn2, vt2, sigs)
+            return EvOut { code: pad + head + " {" + "\n" + inner.code + "\n" + pad + "}"  vn: vn  vt: vt }
+        }
+        SAssign(name, op, rhs_e) {
+            let rs = ev(rhs_e, vn, vt, sigs)
+            if op == "=" {
+                return EvOut { code: f"{pad}{esc(name)} = {rs};"  vn: vn  vt: vt }
+            }
+            var call = ""
+            let base = f"{esc(name)}, {rs}"
+            if op == "+" {
+                call = f"__add({base})"
+            } else if op == "-" {
+                call = f"__sub({base})"
+            } else if op == "*" {
+                call = f"__mul({base})"
+            } else if op == "/" {
+                call = f"__div({base})"
+            } else if op == "%" {
+                call = f"__rem({base})"
+            } else {
+                call = f"{esc(name)} {op} {rs}"
+            }
+            return EvOut { code: f"{pad}{esc(name)} = {call};"  vn: vn  vt: vt }
+        }
+        SAssignIdx(base, idx, op, rhs_e) {
+            let bs = ev(EIdent(base), vn, vt, sigs)
+            let is = ev(idx, vn, vt, sigs)
+            let rs = ev(rhs_e, vn, vt, sigs)
+            return EvOut { code: f"{pad}{esc(base)}[{is} as usize] = {rs};"  vn: vn  vt: vt }
+        }
+        SBlock(stmts) {
+            let inner = block_stmts(stmts, pad + "    ", vn, vt, sigs)
+            return EvOut { code: pad + "{" + "\n" + inner.code + "\n" + pad + "}"  vn: vn  vt: vt }
+        }
+        _ {
+            return EvOut { code: pad + "/* M6-A 未覆盖的语句 */"  vn: vn  vt: vt }
+        }
+    }
+}
+
+fn print_code(args: Vec<Expr>, pad: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
+    if args.len() == 0 {
+        return pad + "println!();"
+    }
+    var parts: Vec<String> = []
+    for a in args {
+        parts.push("(" + ev(a, vn, vt, sigs) + ").__disp()")
+    }
+    if parts.len() == 1 {
+        return pad + "println!(\"{}\", " + parts[0] + ");"
+    }
+    var fmt = ""
+    var i = 0
+    while i < parts.len() {
+        if i > 0 {
+            fmt = fmt + " "
+        }
+        fmt = fmt + "{}"
+        i += 1
+    }
+    return pad + "println!(" + rs_str_lit(fmt) + ", " + join(parts, ", ") + ");"
+}
+
+fn block_stmts(stmts: Vec<Stmt>, pad: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> EvOut {
+    var code = ""
+    var cur_vn = vn
+    var cur_vt = vt
+    var i = 0
+    while i < stmts.len() {
+        let so = stmt(stmts[i], pad, cur_vn, cur_vt, sigs, false)
+        if code.len() > 0 {
+            code = code + "\n"
+        }
+        code = code + so.code
+        cur_vn = so.vn
+        cur_vt = so.vt
+        i += 1
+    }
+    return EvOut { code: code  vn: cur_vn  vt: cur_vt }
+}
+
+// 函数体: 声明了返回型时, 末条 SExpr 作尾表达式
+fn fn_body(body: Vec<Stmt>, pad: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs, has_ret: bool) -> EvOut {
+    if body.len() == 0 {
+        return EvOut { code: ""  vn: vn  vt: vt }
+    }
+    if !has_ret {
+        return block_stmts(body, pad, vn, vt, sigs)
+    }
+    var head: Vec<Stmt> = []
+    var i = 0
+    while i + 1 < body.len() {
+        head.push(body[i])
+        i += 1
+    }
+    let last = body[body.len() - 1]
+    let ho = block_stmts(head, pad, vn, vt, sigs)
+    var code = ho.code
+    match last {
+        SExpr(e) {
+            if code.len() > 0 {
+                code = code + "\n"
+            }
+            code = code + pad + ev(e, ho.vn, ho.vt, sigs)
+        }
+        _ {
+            let so = stmt(last, pad, ho.vn, ho.vt, sigs, false)
+            if code.len() > 0 {
+                code = code + "\n"
+            }
+            code = code + so.code
+        }
+    }
+    return EvOut { code: code  vn: ho.vn  vt: ho.vt }
+}
+
+fn emit_fn(s: Stmt, sigs: FnSigs) -> String {
+    match s {
+        SDef(name, params, ret_opt, body) {
+            let is_main = name == "main"
+            var ps: Vec<String> = []
+            var vn: Vec<String> = []
+            var vt: Vec<String> = []
+            for p in params {
+                ps.push("mut " + esc(p.name) + ": " + rs_ty(p.ty))
+                vn.push(p.name)
+                vt.push(rs_ty(p.ty))
+            }
+            var ret = ""
+            var has_ret = false
+            match ret_opt {
+                Some(rt) {
+                    ret = " -> " + rs_ty(rt)
+                    has_ret = true
+                }
+                None {}
+            }
+            if is_main && !has_ret {
+                let bo = fn_body(body, "    ", vn, vt, sigs, false)
+                return "fn main() {" + "\n" + bo.code + "\n}\n\n"
+            }
+            if is_main {
+                let bo = fn_body(body, "    ", vn, vt, sigs, true)
+                var out = "fn __aine_main()" + ret + " {" + "\n" + bo.code + "\n}\n\n"
+                out = out + "fn main() {" + "\n    println!(\"{}\", __aine_main().__disp());\n}\n\n"
+                return out
+            }
+            var sig = ""
+            if ps.len() > 0 {
+                sig = join(ps, ", ")
+            }
+            let bo = fn_body(body, "    ", vn, vt, sigs, has_ret)
+            return "fn " + esc(name) + "(" + sig + ")" + ret + " {" + "\n" + bo.code + "\n}\n\n"
+        }
+        _ {
+            return ""
+        }
+    }
+}
+
+fn rs_prelude() -> String {
+    var o = "#![allow(unused)]\n"
+    o = o + "fn __add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }\n"
+    o = o + "fn __sub(a: i64, b: i64) -> i64 { a.wrapping_sub(b) }\n"
+    o = o + "fn __mul(a: i64, b: i64) -> i64 { a.wrapping_mul(b) }\n"
+    o = o + "fn __div(a: i64, b: i64) -> i64 {\n"
+    o = o + "    if b == 0 { eprintln!(\"除零错误\"); std::process::exit(101); }\n"
+    o = o + "    if a == i64::MIN && b == -1 { eprintln!(\"除法溢出: i64 最小值除以 -1\"); std::process::exit(101); }\n"
+    o = o + "    a.wrapping_div(b)\n}\n"
+    o = o + "fn __rem(a: i64, b: i64) -> i64 {\n"
+    o = o + "    if b == 0 { eprintln!(\"除零错误\"); std::process::exit(101); }\n"
+    o = o + "    if a == i64::MIN && b == -1 { eprintln!(\"取余溢出: i64 最小值对 -1\"); std::process::exit(101); }\n"
+    o = o + "    a.wrapping_rem(b)\n}\n"
+    o = o + "fn __neg(a: i64) -> i64 {\n"
+    o = o + "    if a == i64::MIN { eprintln!(\"取负溢出: i64 最小值\"); std::process::exit(101); }\n"
+    o = o + "    -a\n}\n"
+    o = o + "fn __strcat(a: &String, b: &String) -> String { format!(\"{}{}\", a, b) }\n"
+    o = o + "fn __fnum(f: f64) -> String {\n"
+    o = o + "    let s = format!(\"{}\", f);\n"
+    o = o + "    if s.contains('.') || s.contains('e') || s.contains('E') { s } else { format!(\"{}.0\", s) }\n}\n"
+    o = o + "trait __Disp { fn __disp(&self) -> String; }\n"
+    o = o + "impl __Disp for () { fn __disp(&self) -> String { \"()\".to_string() } }\n"
+    o = o + "impl __Disp for i64 { fn __disp(&self) -> String { self.to_string() } }\n"
+    o = o + "impl __Disp for f64 { fn __disp(&self) -> String { __fnum(*self) } }\n"
+    o = o + "impl __Disp for bool { fn __disp(&self) -> String { self.to_string() } }\n"
+    o = o + "impl __Disp for String { fn __disp(&self) -> String { self.clone() } }\n"
+    o = o + "impl<T: __Disp> __Disp for Vec<T> { fn __disp(&self) -> String {\n"
+    o = o + "    format!(\"[{}]\", self.iter().map(|x| x.__disp()).collect::<Vec<_>>().join(\", \"))\n} }\n"
+    o = o + "fn __read_file(p: &str) -> String { std::fs::read_to_string(p).unwrap_or_default() }\n"
+    o = o + "fn __cli_args() -> Vec<String> { std::env::args().skip(1).collect() }\n"
+    return o
+}
+
+fn rust_program(program: Vec<Stmt>) -> String {
+    var names: Vec<String> = []
+    var rets: Vec<String> = []
+    var ptypes: Vec<String> = []
+    for s in program {
+        match s {
+            SDef(name, params, ret_opt, _body) {
+                var pts: Vec<String> = []
+                for p in params {
+                    pts.push(rs_ty(p.ty))
+                }
+                var rt = "()"
+                match ret_opt {
+                    Some(r) { rt = rs_ty(r) }
+                    None {}
+                }
+                names.push(name)
+                rets.push(rt)
+                ptypes.push(join(pts, ","))
+            }
+            _ {}
+        }
+    }
+    let sigs = FnSigs { names: names  rets: rets  ptypes: ptypes }
+    var out = rs_prelude()
+    out = out + "\n// ---- 用户代码 ----\n"
+    for s in program {
+        out = out + emit_fn(s, sigs)
+    }
+    return out
+}

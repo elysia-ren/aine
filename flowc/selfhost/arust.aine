@@ -1,0 +1,171 @@
+// arust.aine —— M6-A 自举 Rust 后端驱动(Aine 写, 输出 Rust)
+// 前端复用自举解析器(arlex/arparse/arstr/arcollect 为独立副本, 与归档解耦);
+// 发射器在 aremit.aine。验收口径 = 行为等价(宿主 stdout 逐字节)。
+//
+// 约束(为将来 D16 编译自身): 不用 `?` 传播(用 match), 不用 defer/try-catch,
+// 不用用户 impl 方法, 不用泛型结构体, Map 一律 Map.new()+set。
+
+enum TokKind {
+    TIdent
+    TInt
+    TFloat
+    TStr
+    TOp
+    TSemi
+    TEof
+}
+
+struct Token {
+    kind: TokKind
+    text: String
+    line: i32
+}
+
+enum Expr {
+    EInt(i32)
+    EFloat(f64)
+    EStr(String)
+    EIdent(String)
+    EBin(String, Expr, Expr)
+    EUnary(String, Expr)
+    ECall(Expr, Vec<Expr>)
+    EField(Expr, String)
+    EBlock(Vec<Stmt>)
+    EVec(Vec<Expr>)
+    EUnit
+    EStruct(String, Vec<StructField>)
+    ETry(Expr)
+    ERange(Expr, Expr)
+    EClosure(Vec<Param>, Expr)
+    EIndex(Expr, Expr)
+    EIf(Expr, Vec<Stmt>, Vec<Stmt>)
+    EMatch(Expr, Vec<MatchArm>)
+}
+
+enum Stmt {
+    SLet(String, bool, Option<String>, Expr)
+    SIf(Expr, Vec<Stmt>, Vec<Stmt>)
+    SWhile(Expr, Vec<Stmt>)
+    SFor(String, Expr, Vec<Stmt>)
+    // W53 扁平化后载荷恒为 Expr(裸 return = EStr 哨兵), Option 是死重量(SD-10)
+    SReturn(Expr)
+    SExpr(Expr)
+    SBlock(Vec<Stmt>)
+    SAssign(String, String, Expr)
+    SAssignIdx(String, Expr, String, Expr)
+    SDef(String, Vec<Param>, Option<String>, Vec<Stmt>)
+    SStruct(String, Vec<Field>)
+    SEnum(String, Vec<EVariant>)
+    SImpl(String, Vec<Stmt>)
+    SMod(String, Vec<Stmt>)
+    SImport(String)
+    SMatch(Expr, Vec<MatchArm>)
+    SGo(bool, Vec<Stmt>)
+    SUi(Vec<Stmt>)
+    SGlobalVar(String, Option<String>, Expr)
+}
+
+struct MatchArm {
+    pat: String
+    body: Stmt
+}
+
+struct Field {
+    name: String
+    ty: String
+}
+
+struct StructField {
+    name: String
+    value: Expr
+}
+
+struct EVariant {
+    name: String
+    fields: Vec<String>
+}
+
+struct Param {
+    name: String
+    ty: String
+}
+
+struct EPResult {
+    value: Expr
+    next: i32
+}
+
+struct SPResult {
+    stmt: Stmt
+    next: i32
+}
+
+struct BlockResult {
+    stmts: Vec<Stmt>
+    next: i32
+}
+
+struct TyResult {
+    ty: String
+    next: i32
+}
+
+struct FlatResult {
+    out: Vec<Stmt>
+    loaded: Vec<String>
+}
+
+// var name -> type tables
+struct VarInfo {
+    names: Vec<String>
+    types: Vec<String>
+}
+
+module arstr;
+module arcollect;
+module artype;
+module arlex;
+module arparse;
+module aremit;
+
+
+fn main() -> Result<(), String> {
+    if cli_args.len() < 2 {
+        print("用法: aine run selfhost/arust.aine <输入.aine> <输出.rs>")
+        return Ok(())
+    }
+    let src = read_file(cli_args[0])
+    let toks = tokenize(src)
+    let prb = parse_program(toks)
+    match prb {
+        Err(perr) {
+            return Err("parse: " + perr)
+        }
+        Ok(p) {
+            let src_path = cli_args[0]
+            var dir_end = 0
+            var ci = 0
+            for ch in src_path {
+                if ch == "/" { dir_end = ci + 1 }
+                if ch == "\\" { dir_end = ci + 1 }
+                ci += 1
+            }
+            let src_dir = src_path[..dir_end]
+            let frb = flatten_stmts(p, src_dir, [])
+            match frb {
+                Err(fberr) {
+                    return Err("flat: " + fberr)
+                }
+                Ok(frbok) {
+                    let db = desugar_closures(frbok.out)
+                    let rs = rust_program(db)
+                    if !write_file(cli_args[1], rs) {
+                        return Err("无法写入输出: " + cli_args[1])
+                    }
+                    print("已生成 " + cli_args[1])
+                    return Ok(())
+                }
+            }
+        }
+    }
+}
