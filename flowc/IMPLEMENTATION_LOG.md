@@ -2081,3 +2081,21 @@ W56(fixpoint 崩溃)一直登记为"段错误原因未明"。这轮从 S0 复现
 
 ### 恢复办法
 见 `flowc/_archive/c-backend/README.md`:从 git 历史或 `c-backend.zip` 取回,放回 `examples/` 即可让 `aine build` 重新可用。
+
+## C 归档收尾:D16 侧对账 + rt_* 轨随档 + 陈旧引用清理(2026-12-06)
+
+归档后对"C 产物能跑的东西,D16 到底行不行"做了实测对账,结果分三类:
+
+### ① 真缺口(已修)
+- **声明了非 Unit 返回型的 main,尾值是 Unit**(`account_book`:`fn main() -> Result<(), AppError>` 尾 `run_ui(...)`)——非 Unit main 分支把尾值裸发,撞 E0308。现尾值转语句 + 补 `return <缺省>`。这是 SD-16b 起的结构性缺陷,一直没被差分发现(account_book 在 SKIP 里)。
+- 修后 `account_book` D16 编译通过(494 KB exe)。
+
+### ② C 专属轨(已随档归档)
+- `counter.aine` 用 `rt_*` 自绘轨(语句级 ui),D16 从未支持、C 归档后无后端 → 移入 `_archive/c-backend/`。
+
+### ③ 陈旧引用(已清理)
+- `rust_diff.py` 的 SKIP 里 11 个文件**根本不存在**(`px2_probe_none / todo_app / counter / clock / weather / snake / paint / notepad / calc / chat / ui_demo`),`examples/README` 也把它们当活语料列着 —— 全部清掉,SKIP 只剩真实存在的 10 项。
+- `examples/README` 的 UI 节按真实情况重写(account_book / uiwidgets 可编;counter 归 C 档)。
+
+### 门禁
+`cargo test --release` **190** · `rust_diff` **80 过 / 0 败**

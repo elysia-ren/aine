@@ -24,7 +24,7 @@ fib / hello / cons / mapt / jsontest / strings / records / closuretest / hotest 
 `pkg_tool`(包管理:编译 examples/myapp)/ `fmt_tool`(格式化)/ `compiler_service`(Tooling Protocol 服务)
 
 ### UI 应用(交互类,差分 SKIP)
-`account_book`(SD-16b 项级组件验收)/ `uiwidgets`(SD-16 语句级)/ `counter` / `snake` / `paint` / `notepad` / `calc` / `chat` / `ui_demo` / `clock` / `weather` / `todo_app`
+`account_book`(SD-16b 项级组件 `ui Name { @state, render }`,D16 可编)/ `uiwidgets`(SD-16 语句级 `ui{}`,D16 可编)。`counter` 用的是 C 专属 `rt_*` 自绘轨,已随 C 后端归档。
 
 ### 特殊语义钉子
 `netgo`(build-rust + http + go 线程,网络差分 SKIP)/ `bigstr`(性能)/ `zhstringtest`(CJK)/ `dynmap`(SD-19 动态容器链)/ `globmw`(SD-19 @global 读改写)/ `fileops`(SD-19 文件/进程内建,固定沙箱 `_fileops_tmp` 幂等)/ `w48_min / w51_probe / px_probe`(历史语义回归钉子,保留勿动)

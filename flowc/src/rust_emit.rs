@@ -2684,7 +2684,15 @@ impl Emitter {
             out.push_str("    __go_join_all();\n");
             if let Some(te) = &tail_te {
                 let tc = self.expr(te);
-                out.push_str(&format!("    {}\n", tc));
+                let tt = self.infer(te);
+                if matches!(tt, RTy::Unit) {
+                    // 声明了非 Unit 返回型而尾值是 Unit(如 main 尾 run_ui()): 尾值丢弃 +
+                    // 返回该型缺省 —— 裸发尾值撞 E0308(account_book 首曝)
+                    out.push_str(&format!("    {};\n", tc));
+                    out.push_str(&format!("    return {};\n", default_value(&self.cur_ret)));
+                } else {
+                    out.push_str(&format!("    {}\n", tc));
+                }
             }
             out.push_str("}\n\n");
             // 宿主 CLI(SD-13 后): 非 Unit 返回值恒打印; 动态返回型下无值 return / 落空 = Unit, 静默
