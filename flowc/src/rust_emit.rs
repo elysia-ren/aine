@@ -1113,16 +1113,24 @@ fn __ui_on(name: &str, f: extern "C" fn()) {
 }
 
 // ===== SD-16b: db 内建模块(JSONL 行存储, 镜像解释器 call_db_method) =====
-// 路径语义与解释器 db_path() 一致: 恒 "account.db"
-fn __db_init(_p: &str) -> Result<(), String> {
-    match std::fs::OpenOptions::new().append(true).create(true).open("account.db") {
+// db 连接路径: init 设定, 未设定时缺省 account.db(与宿主 db_path 一致 —— 此前两边都忽略
+// init 实参硬编码 account.db, 多库/自定义路径场景会写错文件)
+static __DB_PATH: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+fn __db_path_get() -> String {
+    __DB_PATH.get_or_init(|| std::sync::Mutex::new("account.db".to_string())).lock().unwrap().clone()
+}
+fn __db_init(p: &str) -> Result<(), String> {
+    *__DB_PATH.get_or_init(|| std::sync::Mutex::new("account.db".to_string())).lock().unwrap() = p.to_string();
+    match std::fs::OpenOptions::new().append(true).create(true).open(p) {
         Ok(_) => Ok(()),
-        Err(e) => Err(format!("db.insert: {}", e)),
+        Err(e) => Err(format!("db.init: {}", e)),
     }
 }
 fn __db_insert(table: &str, fields_json: &str) -> Result<(), String> {
-    let line = format!("{{\"__table\":\"{}\",{}}}\n", table, fields_json);
-    match std::fs::OpenOptions::new().append(true).create(true).open("account.db") {
+    let line = format!("{{\"__table\":\"{}\",{}}}
+", table, fields_json);
+    let __p = __db_path_get();
+    match std::fs::OpenOptions::new().append(true).create(true).open(&__p) {
         Ok(mut f) => std::io::Write::write_all(&mut f, line.as_bytes())
             .map_err(|e| format!("db.insert: {}", e)),
         Err(e) => Err(format!("db.insert: {}", e)),
@@ -1184,7 +1192,8 @@ fn __db_parse_sql(sql: &str) -> (String, Option<String>, bool) {
 }
 fn __db_query(sql: &str) -> Result<Vec<__Map<String>>, String> {
     let (table, order_col, desc) = __db_parse_sql(sql);
-    let content = std::fs::read_to_string("account.db").unwrap_or_default();
+    let __p = __db_path_get();
+    let content = std::fs::read_to_string(&__p).unwrap_or_default();
     let mut rows: Vec<Vec<(String, String)>> = Vec::new();
     for line in content.lines() {
         if line.trim().is_empty() { continue; }
@@ -1211,7 +1220,8 @@ fn __db_query(sql: &str) -> Result<Vec<__Map<String>>, String> {
     Ok(maps)
 }
 fn __db_delete(table: &str, id: &str) -> Result<(), String> {
-    let content = std::fs::read_to_string("account.db").unwrap_or_default();
+    let __p = __db_path_get();
+    let content = std::fs::read_to_string(&__p).unwrap_or_default();
     let mut kept = String::new();
     for line in content.lines() {
         if line.trim().is_empty() { continue; }
@@ -1223,7 +1233,7 @@ fn __db_delete(table: &str, id: &str) -> Result<(), String> {
             kept.push('\n');
         }
     }
-    let _ = std::fs::write("account.db", kept);
+    let _ = std::fs::write(&__p, kept);
     Ok(())
 }
 fn __ui_rerender() {
@@ -3057,15 +3067,15 @@ impl Emitter {
                 // 方法链推断(宿主迭代器管道): iter 透传, map 取闭包体类型, sum 恒 i64
                 if let Expr::Field { base, field, .. } = &**callee {
                     // SD-16b: db 内建模块返回型(? 解包需要)
-                    if let Expr::Ident { name, .. } = &**base {
-                        if name == "db" {
+                    if let Expr::Ident { name, span } = &**base {
+                        if name == "db" && self.lookup(Some(*span), name).is_none() {
                             return match field.as_str() {
                                 "query" => RTy::Res(Box::new(RTy::Vec(Box::new(RTy::Map(Box::new(RTy::Str))))), Box::new(RTy::Str)),
                                 _ => RTy::Res(Box::new(RTy::Unit), Box::new(RTy::Str)),
                             };
                         }
                         // SD-17: http 内建模块返回型
-                        if name == "http" {
+                        if name == "http" && self.lookup(Some(*span), name).is_none() {
                             return RTy::Res(Box::new(RTy::Str), Box::new(RTy::Str));
                         }
                     }
@@ -4709,8 +4719,9 @@ impl Emitter {
 
     fn method_call(&mut self, base: &Expr, mname: &str, args: &[CallArg]) -> String {
         // SD-16b: db 内建模块(JSONL) — PRELUDE __db_*
-        if let Expr::Ident { name, .. } = base {
-            if name == "db" {
+        if let Expr::Ident { name, span } = base {
+            // 只在 db 未被局部/全局绑定时按内建模块处理(同名局部变量优先)
+            if name == "db" && self.lookup(Some(*span), name).is_none() {
                 let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                 let a1 = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
                 return match mname {
@@ -4731,7 +4742,7 @@ impl Emitter {
                 };
             }
             // SD-17: http 内建模块(std::net 零依赖)
-            if name == "http" {
+            if name == "http" && self.lookup(Some(*span), name).is_none() {
                 let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                 return match mname {
                     "get" => format!("__http_get(&{})", a0),

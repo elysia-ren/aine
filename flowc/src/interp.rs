@@ -213,6 +213,8 @@ pub struct Interp {
     globals: HashMap<String, Value>,
     /// ui component names (values in run_ui(...))
     components: std::collections::HashSet<String>,
+    /// db 连接路径(init 设定; 缺省 account.db)
+    db_cur_path: String,
     /// ui component definitions (UI 运行时渲染)
     ui_defs: std::collections::HashMap<String, ast::UiDef>,
     /// SD-16 无头 UI 模型: 句柄计数(解释执行恒无头; 编译产物=真窗口)
@@ -299,6 +301,7 @@ impl Interp {
             impls: HashMap::new(),
             globals: HashMap::new(),
             components: std::collections::HashSet::new(),
+            db_cur_path: "account.db".to_string(),
             ui_defs: std::collections::HashMap::new(),
             ui_handles: 0,
             ui_texts: std::collections::HashMap::new(),
@@ -1166,6 +1169,15 @@ impl Interp {
                 if name == "Map" {
                     return Ok(Value::MapType);
                 }
+                // 词法作用域优先于内建哨兵: `db`/`http`/结构体名/组件名作值只是"名字没绑定时"
+                // 的兜底。此前哨兵判断在环境查找之前, 任何叫 db 的局部变量都会被吞成 Nil
+                // (自举 transpiler 的 `let db = desugar_closures(...)` 即踩中, W56 根因)。
+                if let Some(v) = env.get(name) {
+                    return Ok(v);
+                }
+                if let Some(v) = self.globals.get(name) {
+                    return Ok(v.clone());
+                }
                 if name == "db" || name == "http" || self.structs.contains_key(name) {
                     return Ok(Value::Nil);
                 }
@@ -1173,11 +1185,7 @@ impl Interp {
                     // 组件名作值：以名字字符串承载（run_ui(Counter) 用）
                     return Ok(Value::Str(name.clone().into()));
                 }
-                if let Some(v) = env.get(name) {
-                    Ok(v)
-                } else if let Some(v) = self.globals.get(name) {
-                    Ok(v.clone())
-                } else if let Some(f) = self.fns.get(name) {
+                if let Some(f) = self.fns.get(name) {
                     Ok(Value::Closure {
                         params: f.sig.params.iter().map(|p| p.name.clone()).collect(),
                         body: Box::new(Expr::Block(Box::new(f.body.clone()))),
@@ -3330,9 +3338,12 @@ impl Interp {
                     Some(Value::Str(p)) => p.to_string(),
                     _ => return Err(RtError::msg("db.init 需要文件路径")),
                 };
-                // 初始化: 确保文件可写(不存在则创建)
-                let _ = std::fs::OpenOptions::new().append(true).create(true).open(&path);
-                Ok(Value::Unit)
+                // 初始化: 记录连接路径并确保文件可写(不存在则创建); 返回 Result 与 D16 一致
+                self.db_cur_path = path.clone();
+                match std::fs::OpenOptions::new().append(true).create(true).open(&path) {
+                    Ok(_) => Ok(Value::Result { ok: true, value: Box::new(Value::Unit) }),
+                    Err(e) => Ok(Value::Result { ok: false, value: Box::new(Value::Str(format!("db.init: {}", e).into())) }),
+                }
             }
             "insert" => {
                 let table = args.first().map(db_table_arg).unwrap_or_default();
@@ -3426,8 +3437,8 @@ impl Interp {
     }
 
     fn db_path(&self) -> String {
-        // 最近一次 init 的路径（默认 account.db）
-        "account.db".to_string()
+        // 最近一次 init 的路径（缺省 account.db）
+        self.db_cur_path.clone()
     }
 }
 

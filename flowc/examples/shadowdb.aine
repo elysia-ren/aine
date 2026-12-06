@@ -1,0 +1,30 @@
+// shadowdb —— 局部变量遮蔽内建哨兵(db / http / 结构体名)
+// 宿主曾把哨兵判断放在环境查找之前, 任何叫 db 的局部变量都被吞成 Nil
+// (自举 transpiler 的 `let db = desugar_closures(...)` 即踩中, fixpoint W56 的根因)。
+struct Rec { n: i32 }
+
+fn f() -> i32 {
+    let db = 5
+    return db
+}
+
+fn g() -> i32 {
+    let Rec = 7
+    return Rec
+}
+
+fn h() -> i32 {
+    var http = 9
+    http += 1
+    return http
+}
+
+fn main() {
+    print(f())
+    print(g())
+    print(h())
+    // 内建哨兵在"没有同名绑定时"仍然生效: db 作为模块接收者
+    let p = "_shadowdb_tmp.jsonl"
+    print(f"db_ok={db.init(p)}")
+    print(f"cleanup={file_delete(p)}")
+}
