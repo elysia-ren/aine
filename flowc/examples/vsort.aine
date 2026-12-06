@@ -1,0 +1,17 @@
+// vsort —— 语句位 Vec.sort() 原位变异钉子(SD-19 后补; 此前 sort 全语料零覆盖)
+// 覆盖: 排序后绑定仍可再用(宿主原位变异 / D16 必须原地排, 不能 move 掉绑定)、
+//       数值与字符串两种元素、sort 返回值被丢弃的语句位形态。
+fn main() {
+    var a: Vec<i32> = [3, 1, 2]
+    a.sort()
+    print(a)
+    print(a.len())
+    var s: Vec<String> = ["b", "c", "a"]
+    s.sort()
+    print(s)
+    var i = 0
+    while i < s.len() {
+        print(s[i])
+        i += 1
+    }
+}

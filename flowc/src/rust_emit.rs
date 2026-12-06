@@ -2705,6 +2705,12 @@ impl Emitter {
                             "pop" if matches!(self.infer(base), RTy::Vec(_)) => {
                                 return format!("{}.pop();", bs);
                             }
+                            // sort 在宿主是原位变异(返回 Unit): 语句位必须原地排。
+                            // 走表达式位的 `{ let mut __v = a; __vsort(&mut __v); __v }` 会 move 掉绑定,
+                            // 后续再用 a 即 E0382(此前 sort 在语料里零覆盖, 故一直未被差分发现)。
+                            "sort" if matches!(self.infer(base), RTy::Vec(_)) => {
+                                return format!("__vsort(&mut {});", bs);
+                            }
                             "clear" if matches!(self.infer(base), RTy::Vec(_) | RTy::Map(_)) => {
                                 return format!("{}.clear();", bs);
                             }
