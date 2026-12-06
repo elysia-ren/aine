@@ -332,16 +332,7 @@ fn main() {
         assert_eq!(out, "some 5\nnone\n");
     }
 
-    #[test]
-    fn parser_expr_aine_runs() {
-        let path: std::path::PathBuf = [env!("CARGO_MANIFEST_DIR"), "examples", "parser_expr.aine"].iter().collect();
-        let src = std::fs::read_to_string(&path).unwrap();
-        let (r, out) = run_src(&src);
-        assert!(r.is_ok(), "runtime error: {:?}", r.err());
-        assert!(out.contains("(1 + (2 * 3))"), "precedence: {out}");
-        assert!(out.contains("((1 + 2) * 3)"), "parens: {out}");
-        assert!(out.contains("(3.14 + x)"), "float: {out}");
-    }
+        // parser_expr.aine 已随 C 后端归档(flowc/_archive/c-backend/), 该自举解析器语料不再参与门禁
 
     #[test]
     fn mut_params_can_be_reassigned() {

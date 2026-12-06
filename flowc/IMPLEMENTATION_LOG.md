@@ -2058,3 +2058,26 @@ W56(fixpoint 崩溃)一直登记为"段错误原因未明"。这轮从 S0 复现
 ### 登记(后续)
 - C 路径 2.1 亿次分配**不列为工作项**(冻结路径已登记为已知量级限制;若自举链改发 Rust 则自然消失)
 - `db` 的 query/delete 路径同样改为动态路径,但多库并发场景仍共享单一全局(单连接模型未变)
+
+## C 后端冻结入档 — C 链整体退役(2026-12-06)
+
+按"C 不再是交付身份、D16 为唯一交付后端"的定位收口:自举 C 链连同其门禁整体归档,不再维护。
+
+### 归档内容
+`flowc/_archive/c-backend/`(附 `c-backend.zip`):`transpiler` / `alee`(C 发射器)/ `alparse` / `allex` / `alstr` / `alcollect` / `altype` / `altypeck` / `alvalueal` / `alrender` / `alinterp` / `astdump` / `ide` / `parser_stmt` / `parser_expr` / `hostparsetest` / `modtest_util` + `parse_diff.sh`,含 `README.md` 说明冻结理由、内容清单、恢复方法。
+
+### 连带退役
+- `aine run examples/transpiler.aine`(32 案自举自测)
+- `bash conformance/parse_diff.sh`(宿主解析器 vs 自举解析器,13/13)—— 依赖 `astdump.aine`
+- 差分语料:`transpiler / alinterp / parser_expr`(PASS)与 `al* / astdump / ide / parser_stmt`(HOST_SKIP);差分 **91 → 80 过 / 0 败**,语料总数 104 → 88
+- `interp_tests::parser_expr_aine_runs` 随语料退役(cargo 191 → 190)
+
+### 代码侧
+- `aine build` 子命令保留(不删代码),但驱动缺失时明确提示:"C 后端已冻结归档,请用 `aine build-rust`"(此前是晦涩的"找不到转译器")。
+- `aine ast` 保留(宿主自身能力,不再承担 parse_diff 门禁)。
+
+### 现役门禁
+`cargo test --release`(**190**)· `python conformance/rust_diff.py`(**80 过 / 0 败**)
+
+### 恢复办法
+见 `flowc/_archive/c-backend/README.md`:从 git 历史或 `c-backend.zip` 取回,放回 `examples/` 即可让 `aine build` 重新可用。

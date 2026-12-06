@@ -719,6 +719,11 @@ fn run_build(path: &str, out: Option<&str>) -> ExitCode {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let compiler = root.join("examples").join("transpiler.aine");
     if !compiler.exists() {
+        eprintln!("error: C 后端已冻结归档(flowc/_archive/c-backend/), 不再可用");
+        eprintln!("       请用 `aine build-rust <src>`(D16 Rust 后端, 唯一交付路径)");
+        return ExitCode::FAILURE;
+    }
+    if !compiler.exists() {
         eprintln!("error: 找不到转译器: {}", compiler.display());
         return ExitCode::FAILURE;
     }
