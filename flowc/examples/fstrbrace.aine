@@ -1,0 +1,10 @@
+// fstrbrace —— f-string 插值内花括号按深度配对(结构体字面量/嵌套 Map 不再截断插值)
+struct J { id: String n: i32 }
+fn keep(j: J) -> i32 { return j.n }
+fn main() {
+    print(f"C={keep(J { id: "a", n: 1 })}")
+    print(f"M={keep(J { id: "b", n: 2 })}/{keep(J { id: "c", n: 3 })}")
+    var m = Map.new()
+    m.set("k", "v")
+    print(f"map={m.len()}")
+}

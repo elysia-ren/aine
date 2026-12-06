@@ -1,0 +1,17 @@
+// semis —— 语句末尾可选分号(GRAMMAR.ebnf ';'? 的实现对齐)
+// 显式分号 = 语句位(不是块尾值); 无分号时末句仍是块尾值。
+struct J { id: String n: i32 }
+fn keep(j: J) -> i32 { return j.n }
+fn main() {
+    let x = 1;
+    var y = 2;
+    print(x + y);
+    if x == 1 {
+        print("one");
+    }
+    var i = 0;
+    while i < 2 {
+        i += 1;
+    }
+    print(i);
+}

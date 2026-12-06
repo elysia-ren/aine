@@ -4640,7 +4640,7 @@ impl Emitter {
             raw_lit.push_str(chunk);
             esc_lit.push_str(&chunk.replace('{', "{{").replace('}', "}}"));
             let after = &rest[start + 1..];
-            match after.find('}') {
+            match crate::parser::fmt_brace_end(after) {
                 Some(end) => {
                     let expr_src = &after[..end];
                     if let Some(expr) = crate::parser::parse_expression_str(expr_src) {

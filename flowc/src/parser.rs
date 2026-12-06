@@ -843,8 +843,7 @@ impl<'a> Parser<'a> {
 
     // ---- statements ----
 
-    fn parse_block(&mut self) -> Block {
-        let start = self.cur().span.start;
+    fn parse_block(&mut self) -> Block {        let start = self.cur().span.start;
         let mut stmts = Vec::new();
         let mut tail = None;
         if self.expect(TokenKind::LBrace, "'{'").is_err() {
@@ -854,12 +853,26 @@ impl<'a> Parser<'a> {
             if self.on_new_line() {
                 // fine — newline separates statements
             }
+            // 文法 GRAMMAR.ebnf: LetStmt/ExprStmt 的 ';'? = 可选语句分隔符。
+            // 显式分号 = 该语句为语句位(不是块尾值), 与 Rust/JS 直觉一致;
+            // 无分号时末句表达式仍是块尾值(原有行为不变)。
+            while self.at(TokenKind::Semi) {
+                self.advance();
+            }
             match self.parse_stmt() {
-                Some(Stmt::Expr(e)) if self.at(TokenKind::RBrace) => {
-                    // last expression becomes the block's tail value
-                    tail = Some(Box::new(*e));
+                Some(s) => {
+                    let explicit_semi = self.at(TokenKind::Semi);
+                    while self.at(TokenKind::Semi) {
+                        self.advance();
+                    }
+                    match s {
+                        Stmt::Expr(e) if !explicit_semi && self.at(TokenKind::RBrace) => {
+                            // last expression becomes the block's tail value
+                            tail = Some(Box::new(*e));
+                        }
+                        other => stmts.push(other),
+                    }
                 }
-                Some(s) => stmts.push(s),
                 None => {
                     if self.at(TokenKind::RBrace) {
                         break;
@@ -1657,6 +1670,44 @@ impl<'a> Parser<'a> {
 
 /// Parse a single expression from a string (used by f-string interpolation
 /// at interpretation time). Returns None on lex/parse errors.
+/// f-string 插值段的结束位置: 入参从 `{` 之后开始, 返回配对 `}` 的字节偏移(相对入参)。
+/// 花括号按深度配对(结构体字面量/嵌套 Map 都带自己的花括号), 字符串字面量内的花括号不计数。
+/// 宿主 eval_fmt 与 D16 fstr 共用, 保证两路插值边界一致。
+pub fn fmt_brace_end(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn parse_expression_str(src: &str) -> Option<crate::ast::Expr> {
     let lexed = crate::lexer::Lexer::new(src).lex();
     if lexed.diagnostics.has_errors() {

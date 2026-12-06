@@ -2829,7 +2829,7 @@ impl Interp {
         while let Some(start) = rest.find('{') {
             out.push_str(&rest[..start]);
             let after = &rest[start + 1..];
-            match after.find('}') {
+            match crate::parser::fmt_brace_end(after) {
                 Some(end) => {
                     let expr_src = &after[..end];
                     if let Some(expr) = crate::parser::parse_expression_str(expr_src) {
