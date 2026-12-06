@@ -2225,7 +2225,10 @@ impl Interp {
                 Ok(Value::Bool(std::fs::rename(&from, &to).is_ok()))
             }
             "proc_run" => {
-                // proc_run(program, args: Vec<String>, stdin_text) -> Map {exit, stdout}
+                // proc_run(prog, args, stdin_text[, opts]) -> Map{exit, stdout[, stderr][, timedout]}
+                // opts: {hide: bool   无窗口(CREATE_NO_WINDOW)
+                //        stderr: bool 捕获 stderr → 结果多一个 stderr 键
+                //        timeout_ms: int 超时即 kill, exit = -124, timedout = true}
                 let prog = args.first().map(|v| v.display()).unwrap_or_default();
                 let mut cmd_args: Vec<String> = Vec::new();
                 if let Some(Value::Vec(v)) = args.get(1) {
@@ -2234,40 +2237,69 @@ impl Interp {
                     }
                 }
                 let stdin_text = args.get(2).map(|v| v.display()).unwrap_or_default();
-                use std::io::Write;
-                let spawned = std::process::Command::new(&prog)
-                    .args(&cmd_args)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-                match spawned {
-                    Ok(mut child) => {
-                        if let Some(mut sin) = child.stdin.take() {
-                            let _ = sin.write_all(stdin_text.as_bytes());
-                        }
-                        match child.wait_with_output() {
-                            Ok(out) => {
-                                let mut m: Vec<(String, Value)> = Vec::new();
-                                m.push(("exit".into(), Value::Int(out.status.code().unwrap_or(-1) as i64)));
-                                m.push(("stdout".into(), Value::Str(String::from_utf8_lossy(&out.stdout).into())));
-                                Ok(Value::Map(m))
-                            }
-                            Err(e) => {
-                                let mut m: Vec<(String, Value)> = Vec::new();
-                                m.push(("exit".into(), Value::Int(-126)));
-                                m.push(("stdout".into(), Value::Str(format!("[proc_run wait error: {}]", e).into())));
-                                Ok(Value::Map(m))
-                            }
-                        }
+                let (hide, cap_err, timeout_ms) = match args.get(3) {
+                    Some(Value::Map(kv)) => {
+                        let get = |k: &str| kv.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+                        let hide = matches!(get("hide"), Some(Value::Bool(true)));
+                        let cap = matches!(get("stderr"), Some(Value::Bool(true)));
+                        let tmo = match get("timeout_ms") {
+                            Some(Value::Int(n)) if n > 0 => Some(n),
+                            _ => None,
+                        };
+                        (hide, cap, tmo)
                     }
-                    Err(e) => {
-                        let mut m: Vec<(String, Value)> = Vec::new();
-                        m.push(("exit".into(), Value::Int(-127)));
-                        m.push(("stdout".into(), Value::Str(format!("[proc_run error: {}]", e).into())));
-                        Ok(Value::Map(m))
+                    _ => (false, false, None),
+                };
+                Ok(run_child(&prog, &cmd_args, &stdin_text, hide, cap_err, timeout_ms))
+            }
+            "file_ctime" => {
+                // 创建时间(UNIX 秒); 缺失 -1
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Int(file_time_secs(&path, TimeKind::Created)))
+            }
+            "file_atime" => {
+                // 最后访问时间(UNIX 秒); 缺失 -1
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Int(file_time_secs(&path, TimeKind::Accessed)))
+            }
+            "is_symlink" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(std::fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false)))
+            }
+            "file_attr_bits" => {
+                // Windows FILE_ATTRIBUTE_* 原始位(只读/隐藏/系统/目录…); 不可用 -1
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Int(file_attr_bits(&path)))
+            }
+            "localtime" => {
+                // localtime(secs) -> Map{year,month,day,hour,minute,second,wday}
+                let secs = match args.first() {
+                    Some(Value::Int(i)) => *i,
+                    Some(Value::Float(f)) => *f as i64,
+                    _ => 0,
+                };
+                let kv: Vec<(String, Value)> = localtime_fields(secs)
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::Int(v)))
+                    .collect();
+                Ok(Value::Map(kv))
+            }
+            "hash_hex" => {
+                // hash_hex(algo, text) -> 小写十六进制; algo ∈ {md5, sha1, sha256}
+                let algo = args.first().map(|v| v.display()).unwrap_or_default();
+                let text = args.get(1).map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Str(crate::hash_prelude::hash_hex(&algo, text.as_bytes()).into()))
+            }
+            "hash_bytes_hex" => {
+                // hash_bytes_hex(algo, Vec<i64>) -> 小写十六进制(文件内容哈希用)
+                let algo = args.first().map(|v| v.display()).unwrap_or_default();
+                let mut bytes: Vec<u8> = Vec::new();
+                if let Some(Value::Vec(v)) = args.get(1) {
+                    for x in v.iter() {
+                        if let Value::Int(i) = x { bytes.push((*i as i64 & 0xff) as u8); }
                     }
                 }
+                Ok(Value::Str(crate::hash_prelude::hash_hex(&algo, &bytes).into()))
             }
             "dir_create" => {
                 let path = args.first().map(|v| v.display()).unwrap_or_default();
@@ -2915,6 +2947,208 @@ fn value_order_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         _ => a.display().cmp(&b.display()),
     }
+}
+
+/// 本地时间(秒级时间戳 → 本地时区字段)。Windows 走 SystemTimeToTzSpecificLocalTime;
+/// 其余平台退化为 UTC(无第三方依赖可用), 文档注明。
+#[cfg(windows)]
+fn localtime_fields(secs: i64) -> Vec<(String, i64)> {
+    #[repr(C)]
+    struct FileTime { low: u32, high: u32 }
+    #[repr(C)]
+    struct SysTime {
+        year: u16, month: u16, wday: u16, day: u16,
+        hour: u16, minute: u16, second: u16, ms: u16,
+    }
+    extern "system" {
+        fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SysTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(tz: *const core::ffi::c_void, utc: *const SysTime, local: *mut SysTime) -> i32;
+    }
+    // UNIX 秒 → FILETIME(1601 起的 100ns 计数)
+    let ticks: u128 = ((secs as i128) + 11_644_473_600i128).max(0) as u128 * 10_000_000u128;
+    let ft = FileTime { low: (ticks & 0xffff_ffff) as u32, high: ((ticks >> 32) & 0xffff_ffff) as u32 };
+    let mut utc = SysTime { year: 1601, month: 1, wday: 0, day: 1, hour: 0, minute: 0, second: 0, ms: 0 };
+    let mut local = SysTime { year: 1601, month: 1, wday: 0, day: 1, hour: 0, minute: 0, second: 0, ms: 0 };
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 {
+            return localtime_utc(secs);
+        }
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return localtime_utc(secs);
+        }
+    }
+    vec![
+        ("year".into(), local.year as i64),
+        ("month".into(), local.month as i64),
+        ("day".into(), local.day as i64),
+        ("hour".into(), local.hour as i64),
+        ("minute".into(), local.minute as i64),
+        ("second".into(), local.second as i64),
+        ("wday".into(), local.wday as i64),
+    ]
+}
+
+/// UTC 字段(非 Windows 的退化实现, 也是 Windows 失败时的兜底)
+fn localtime_utc(secs: i64) -> Vec<(String, i64)> {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    vec![
+        ("year".into(), year),
+        ("month".into(), m),
+        ("day".into(), d),
+        ("hour".into(), rem / 3600),
+        ("minute".into(), (rem % 3600) / 60),
+        ("second".into(), rem % 60),
+        ("wday".into(), (days + 4).rem_euclid(7)),
+    ]
+}
+
+#[cfg(not(windows))]
+fn localtime_fields(secs: i64) -> Vec<(String, i64)> { localtime_utc(secs) }
+
+enum TimeKind {
+    Created,
+    Accessed,
+}
+
+/// 文件时间(UNIX 秒); 取不到 = -1
+fn file_time_secs(path: &str, kind: TimeKind) -> i64 {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return -1,
+    };
+    let t = match kind {
+        TimeKind::Created => meta.created(),
+        TimeKind::Accessed => meta.accessed(),
+    };
+    match t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(d) => d.as_secs() as i64,
+        None => -1,
+    }
+}
+
+#[cfg(windows)]
+fn file_attr_bits(path: &str) -> i64 {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+    }
+    let w: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+    let a = unsafe { GetFileAttributesW(w.as_ptr()) };
+    if a == 0xFFFF_FFFF { -1 } else { a as i64 }
+}
+
+#[cfg(not(windows))]
+fn file_attr_bits(_path: &str) -> i64 {
+    -1
+}
+
+/// proc_run 结果表: exit / stdout [, stderr] [, timedout]
+fn proc_map(exit: i64, stdout: String, stderr: Option<String>, timedout: bool) -> Value {
+    let mut m: Vec<(String, Value)> = Vec::new();
+    m.push(("exit".into(), Value::Int(exit)));
+    m.push(("stdout".into(), Value::Str(stdout.into())));
+    if let Some(e) = stderr {
+        m.push(("stderr".into(), Value::Str(e.into())));
+    }
+    if timedout {
+        m.push(("timedout".into(), Value::Bool(true)));
+    }
+    Value::Map(m)
+}
+
+/// 子进程执行: 可选无窗口 / 捕获 stderr / 超时(kill 后 exit=-124, timedout=true)。
+fn run_child(prog: &str, cmd_args: &[String], stdin_text: &str, hide: bool, cap_err: bool, timeout_ms: Option<i64>) -> Value {
+    use std::io::{Read, Write};
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(cmd_args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(if cap_err { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+    #[cfg(windows)]
+    if hide {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = hide;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return proc_map(-127, format!("[proc_run error: {}]", e), None, false),
+    };
+    let child_pid = child.id();
+    if let Some(mut sin) = child.stdin.take() {
+        let _ = sin.write_all(stdin_text.as_bytes());
+    }
+    // 管道必须并发读: 子进程输出超过管道缓冲会阻塞在写端(等父进程读), 顺序 wait 会死锁
+    let mut out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut b);
+        }
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(mut p) = err_pipe {
+            let _ = p.read_to_end(&mut b);
+        }
+        b
+    });
+    let mut timedout = false;
+    let status = match timeout_ms {
+        None => child.wait().ok(),
+        Some(ms) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms.max(1) as u64);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            timedout = true;
+                            // 只 kill 直接子进程不够: 孙进程仍持有管道句柄, 读线程会等到它自然退出。
+                            // Windows 用 taskkill /T 终止整棵进程树; 其余平台只能 kill 直接子进程。
+                            #[cfg(windows)]
+                            {
+                                let _ = std::process::Command::new("taskkill")
+                                    .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status();
+                            }
+                            let _ = child.kill();
+                            break child.wait().ok();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => return proc_map(-126, format!("[proc_run wait error: {}]", e), None, false),
+                }
+            }
+        }
+    };
+    let out_b = t_out.join().unwrap_or_default();
+    let err_b = t_err.join().unwrap_or_default();
+    let code = if timedout {
+        -124
+    } else {
+        status.and_then(|s| s.code()).map(|c| c as i64).unwrap_or(-1)
+    };
+    let stderr = if cap_err { Some(String::from_utf8_lossy(&err_b).to_string()) } else { None };
+    proc_map(code, String::from_utf8_lossy(&out_b).to_string(), stderr, timedout)
 }
 
 pub fn rt_error_text(e: &RtError) -> String {

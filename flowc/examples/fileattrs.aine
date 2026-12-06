@@ -1,0 +1,18 @@
+// fileattrs —— 文件属性内建: ctime / atime / is_symlink / attr_bits
+// 固定沙箱 _fileattrs_tmp, 幂等; 只判符号不判具体时间(与 fileops 同策略)。
+fn main() {
+    let dir = "_fileattrs_tmp"
+    dir_create(dir)
+    let f = dir + "/a.txt"
+    write_file(f, "x")
+    print(f"ctime_pos={file_ctime(f) > 0}")
+    print(f"atime_pos={file_atime(f) > 0}")
+    print(f"file_symlink={is_symlink(f)}")
+    print(f"dir_attr_ok={file_attr_bits(dir) >= 0}")
+    print(f"file_attr_ok={file_attr_bits(f) >= 0}")
+    let miss = dir + "/nope"
+    print(f"miss_ctime={file_ctime(miss)}")
+    print(f"miss_atime={file_atime(miss)}")
+    print(f"miss_symlink={is_symlink(miss)}")
+    print(f"delete={file_delete(f)}")
+}

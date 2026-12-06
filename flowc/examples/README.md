@@ -1,6 +1,6 @@
 # examples/ 语料地图
 
-顶层 109 个 `.aine` 全部是**活文件**(参与编译验证或自举链);历史调试探针在 `_archive/`(37 个,不参与任何门禁)。
+顶层 113 个 `.aine` 全部是**活文件**(参与编译验证或自举链);历史调试探针在 `_archive/`(37 个,不参与任何门禁)。
 
 ## 调用速查
 
@@ -18,7 +18,7 @@ python conformance/rust_diff.py
 `transpiler.aine`(Aine 写的编译器,`aine run examples/transpiler.aine <in> <out.c>`,无参 = 32 案自测;自测还要读 parser_stmt 等伴生文件,见下)+ 模块 `altype / allex / alparse / alstr / alcollect / alee(C 发射器)/ altypeck / alvalueal / alrender / modtest_util`
 伴生工具(自测/门的输入,**同样是活文件**):`parser_stmt / parser_expr / parser_stmt 之外的 fib/hello/strings 等 14 个被自测 read_file 的语料已在差分集里`、`astdump`(AST 转储,parse_diff 门)、`alinterp`(Aine 写的解释器)、`hostparsetest`
 
-### 差分语料(86 个,rust_diff.py 自动枚举顶层)
+### 差分语料(90 个,rust_diff.py 自动枚举顶层)
 fib / hello / cons / mapt / jsontest / strings / records / closuretest / hotest / mini2·3·24·25·26·30·31 / _wv 系列 / esctest 系列 / probe_* 系列 / dynmap / globmw / fileops …(全量清单以 `rust_diff.py` 输出的 PASS list 为准)
 
 ### 自举工具链应用(SD-18 复活)

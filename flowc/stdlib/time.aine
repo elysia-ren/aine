@@ -18,3 +18,32 @@ fn fmt_duration(secs: i32) -> String {
     let s = secs - h * 3600 - m * 60
     return f"{h}h{m}m{s}s"
 }
+
+// 本地时区字段(内建 localtime): Map{year,month,day,hour,minute,second,wday}
+fn local_parts(secs: i32) -> Map {
+    return localtime(secs)
+}
+
+fn pad2(n: i32) -> String {
+    if n < 10 {
+        return "0" + f"{n}"
+    }
+    return f"{n}"
+}
+
+// 本地时间 "YYYY-MM-DD HH:MM:SS"
+fn time_str(secs: i32) -> String {
+    let t = localtime(secs)
+    let y = t.get("year").unwrap_or(0)
+    let mo = t.get("month").unwrap_or(1)
+    let d = t.get("day").unwrap_or(1)
+    let h = t.get("hour").unwrap_or(0)
+    let mi = t.get("minute").unwrap_or(0)
+    let s = t.get("second").unwrap_or(0)
+    return f"{y}-{pad2(mo)}-{pad2(d)} {pad2(h)}:{pad2(mi)}:{pad2(s)}"
+}
+
+// 当前本地时间串
+fn now_str() -> String {
+    return time_str(now())
+}

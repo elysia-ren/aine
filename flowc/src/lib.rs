@@ -13,6 +13,7 @@ pub mod debugger;
 pub mod diagnostics;
 pub mod fmt;
 pub mod hir;
+pub mod hash_prelude;
 pub mod http;
 pub mod interp;
 pub mod json;
@@ -109,17 +110,43 @@ pub fn read_source_with_modules(path: &Path) -> Result<String, String> {
     inline_module_text(&root, &dir, &mut visited)
 }
 
+
+/// 显式路径模块(`module ../src/core;`): 相对入口目录解析并在原行位置内联
+fn inline_explicit(p: &Path, _dir: &Path, visited: &mut HashSet<PathBuf>, out: &mut Vec<String>) -> Result<(), String> {
+    let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if !visited.insert(canonical.clone()) {
+        return Err(format!("模块环路：'{}' 被重复加载（{}）", p.display(), canonical.display()));
+    }
+    let text = read_to_string_retry(p)
+        .map_err(|e| format!("无法加载模块 '{}'：{}", p.display(), e))?;
+    let sub_dir = p.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let inlined = inline_module_text(&text, &sub_dir, visited)?;
+    out.push(inlined);
+    Ok(())
+}
 fn inline_module_text(src: &str, dir: &Path, visited: &mut HashSet<PathBuf>) -> Result<String, String> {
     let mut out: Vec<String> = Vec::new();
     for line in src.lines() {
         let trimmed = line.trim();
         let name = match trimmed.strip_prefix("module ").or_else(|| trimmed.strip_prefix("mod ")).and_then(|s| s.strip_suffix(';')) {
-            Some(n) if !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_') => n,
+            // 模块名: 标识符, 或显式相对/绝对路径(允许 / \ . - : 与 Unicode)
+            Some(n) if !n.is_empty()
+                && n.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '/' || c == '\\' || c == '.' || c == '-' || c == ':' || c == ' ') => n.trim(),
             _ => {
                 out.push(line.to_string());
                 continue;
             }
         };
+        // 显式路径(跨目录): `module ../src/core;` / `module sub/x;` —— 相对入口目录解析, 不做 stdlib 回退
+        let explicit = name.contains('/') || name.contains('\\') || name.starts_with('.') || name.contains(':');
+        if explicit {
+            let mut p = dir.join(name);
+            if p.extension().is_none() {
+                p.set_extension("aine");
+            }
+            inline_explicit(&p, dir, visited, &mut out)?;
+            continue;
+        }
         // 搜索路径：入口同目录 → 入口上级/stdlib → AINE_STDLIB → 可执行文件同级 stdlib
         // → CWD/stdlib。后三条让外部项目也能 `module path;` 用上标准库
         // (此前只有前两条+CWD, 外部项目拿不到编译器自带 stdlib)。

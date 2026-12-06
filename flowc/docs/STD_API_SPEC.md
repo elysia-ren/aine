@@ -24,6 +24,12 @@
 | file_size(path) -> I64(缺失 -1) | ✓ | ✗ | ✓ | — | 已有(同上) |
 | file_mtime(path) -> I64(UNIX 秒,缺失 -1) | ✓ | ✗ | ✓ | — | 已有(同上) |
 | is_dir(path) -> Bool | ✓ | ✗ | ✓ | — | 已有(同上) |
+| proc_run(prog, args, stdin[, opts]) -> Map{exit, stdout[, stderr][, timedout]} | ✓ | ✗ | ✓ | — | 已有(2026-12-06 选项): opts = Map{hide, stderr, timeout_ms}; 超时 exit=-124 + timedout=true, 终止进程树 |
+| hash_hex(algo, text) / hash_bytes_hex(algo, bytes) -> String | ✓ | ✗ | ✓ | — | 已有(2026-12-06): algo ∈ md5/sha1/sha256, 小写十六进制; 未知算法 = 空串 |
+| localtime(secs) -> Map{year,month,day,hour,minute,second,wday} | ✓(Windows 本地时区; 其余 UTC) | ✗ | ✓ | — | 已有(2026-12-06) |
+| file_ctime / file_atime(path) -> I64 | ✓(缺失 -1) | ✗ | ✓ | — | 已有(2026-12-06) |
+| is_symlink(path) -> Bool | ✓(不跟随) | ✗ | ✓ | — | 已有(2026-12-06) |
+| file_attr_bits(path) -> I64 | ✓(Windows FILE_ATTRIBUTE_*; 不可用 -1) | ✗ | ✓ | — | 已有(2026-12-06) |
 | proc_run(prog, args, stdin) -> Map{exit, stdout} | ✓ | ✗ | ✓ | — | 已有(同上;spawn/wait 失败 = exit -127/-126 且错误文本入 stdout) |
 | cli_args | 全局注入 | 全局注入 | ✓ | ✓(al_cli_args) | 已有 |
 | run_ui | 文本渲染桩 | AUnit | ✓ | — | 桩(E4 真渲染) |

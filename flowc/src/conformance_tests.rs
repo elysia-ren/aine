@@ -320,4 +320,46 @@ fn main() {
         let gen2 = crate::rust_emit::emit_program(&parsed2.program.unwrap());
         assert!(!gen2.contains("__aine_test_main"), "有 main 时不应生成测试入口");
     }
+
+    // ---- SD-21: 哈希向量 / 跨目录 module 路径 ----
+
+    #[test]
+    fn hash_vectors_match_reference() {
+        // 期望值取自 Python hashlib 交叉验证
+        assert_eq!(crate::hash_prelude::md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(crate::hash_prelude::sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            crate::hash_prelude::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(crate::hash_prelude::md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(crate::hash_prelude::sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            crate::hash_prelude::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 跨块输入(> 64 字节)
+        let long = b"12345678901234567890123456789012345678901234567890123456789012345678901234567890";
+        assert_eq!(crate::hash_prelude::md5_hex(long), "57edf4a22be3c955ac49da2e2107b67a");
+        assert_eq!(
+            crate::hash_prelude::sha256_hex(long),
+            "f371bc4a311f2b009eef952dd83ca80e2b60026c8e935592d0f9c308453c813e"
+        );
+    }
+
+    #[test]
+    fn module_explicit_relative_path() {
+        let base = std::env::temp_dir().join("aine_modtest_sd21");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("tests")).unwrap();
+        std::fs::write(base.join("src/core.aine"), "fn cval() -> i32 { return 11 }
+").unwrap();
+        let entry = base.join("tests/t.aine");
+        std::fs::write(&entry, "module ../src/core;
+fn main() { print(cval()) }
+").unwrap();
+        let merged = crate::read_source_with_modules(&entry).expect("跨目录 module 应能内联");
+        assert!(merged.contains("fn cval"), "跨目录 module 未内联: {}", merged);
+    }
 }

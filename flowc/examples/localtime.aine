@@ -1,0 +1,16 @@
+module time;
+// localtime —— 本地时区字段 + stdlib/time 的格式化
+// 取 UTC 正午(43200)使日期在 ±12h 时区下仍是同一天, 避免语料绑死时区。
+fn main() {
+    let t = localtime(43200)
+    print(f"y={t.get("year").unwrap_or(0)}")
+    print(f"m={t.get("month").unwrap_or(0)}")
+    print(f"d={t.get("day").unwrap_or(0)}")
+    let h = t.get("hour").unwrap_or(-1)
+    print(f"hour_in_range={h >= 0 && h <= 23}")
+    let w = t.get("wday").unwrap_or(-1)
+    print(f"wday_in_range={w >= 0 && w <= 6}")
+    let s = time_str(43200)
+    print(f"str_len={s.len()}")
+    print(f"str_date_prefix={s[0..10] == "1970-01-01"}")
+}

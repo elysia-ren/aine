@@ -2011,3 +2011,25 @@ account_book.aine(设计定稿 §69 全形态)编译端到端:项级 `ui Name { 
 
 ### 登记(后续)
 - `proc_run` 选项(hide_window / 捕获 stderr / 超时)、哈希内建(md5/sha)、本地时区格式化、文件属性(ctime/atime/attrs/is_symlink)、跨目录 `module` — 均确认为真缺口,按内建规范分批落(不进本批)
+
+## SD-21:进程选项 + 内容哈希 + 本地时间 + 文件属性 + 跨目录模块 — 完成 ✅(2026-12-06)
+
+SD-20 登记的五条真缺口按内建规范一次落清(签名先进 STD_API_SPEC → 两路同步 → 语料钉住)。
+
+### 实现
+1. `proc_run` 第 4 参选项 Map:`hide`(CREATE_NO_WINDOW)/ `stderr`(捕获) / `timeout_ms`(超时终止**进程树**, exit=-124 + timedout)。坑:管道必须并发读(否则大输出死锁);只 kill 直接子进程不够 —— 孙进程持有管道句柄,读线程会等到它自然退出(实测 4.1s → taskkill /T 后 0.59s)。
+2. 哈希 `hash_hex` / `hash_bytes_hex`(md5/sha1/sha256):实现放在 `src/hash_prelude.rs`,**宿主与生成代码共用同一份源码**(rust_emit `include_str!` 拼进 PRELUDE),杜绝两路各自实现漂移。与 Python hashlib 交叉验证。
+3. `localtime`(Windows FileTimeToSystemTime + SystemTimeToTzSpecificLocalTime;其余平台退化 UTC)+ stdlib/time 的 `time_str` / `now_str` / `pad2`。
+4. `file_ctime` / `file_atime` / `is_symlink` / `file_attr_bits`。
+5. `module <相对路径>;` 跨目录解析(`lib.rs` 显式路径分支 + `inline_explicit`),不做 stdlib 回退。
+6. 顺带对齐:未声明返回型的函数把**非 Unit 块尾值**计入返回型 —— 此前 main 的尾值宿主打印、D16 丢弃。
+
+### 测试与验证
+- 差分 **90/0**(86 → 90:+procview/fileattrs/hashvec/localtime);cargo **191**(+2:哈希向量 / 跨目录 module);parse_diff 13/13;自测 32 案
+- 新语料:`procview`(选项与结果键)、`fileattrs`(四属性 + 缺失)、`hashvec`(三种算法 + 字节通道 + 文件内容哈希)、`localtime`(本地字段 + 格式化, 取 UTC 正午避开时区日期漂移)
+- 超时实测:300ms 超时 → `exit=-124` / `timedout=true`,总耗时 0.59s
+
+### 登记(后续)
+- 超时的进程树终止依赖 `taskkill`(Windows);非 Windows 只 kill 直接子进程
+- `localtime` 非 Windows 退化为 UTC(无第三方依赖)
+- 哈希定位为内容标识/校验,不是安全用途

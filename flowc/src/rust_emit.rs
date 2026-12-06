@@ -143,6 +143,27 @@ fn __file_rename_noreplace(f: &str, t: &str) -> bool {
 }
 fn __dir_create(p: &str) -> bool { std::fs::create_dir_all(p).is_ok() }
 fn __file_delete(p: &str) -> bool { std::fs::remove_file(p).is_ok() }
+fn __file_ctime(p: &str) -> i64 {
+    match std::fs::metadata(p).and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(d) => d.as_secs() as i64, None => -1,
+    }
+}
+fn __file_atime(p: &str) -> i64 {
+    match std::fs::metadata(p).and_then(|m| m.accessed()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(d) => d.as_secs() as i64, None => -1,
+    }
+}
+fn __is_symlink(p: &str) -> bool { std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false) }
+#[cfg(windows)]
+fn __file_attr_bits(p: &str) -> i64 {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" { fn GetFileAttributesW(name: *const u16) -> u32; }
+    let w: Vec<u16> = std::ffi::OsStr::new(p).encode_wide().chain(std::iter::once(0)).collect();
+    let a = unsafe { GetFileAttributesW(w.as_ptr()) };
+    if a == 0xFFFF_FFFF { -1 } else { a as i64 }
+}
+#[cfg(not(windows))]
+fn __file_attr_bits(_p: &str) -> i64 { -1 }
 fn __file_size(p: &str) -> i64 { match std::fs::metadata(p) { Ok(m) => m.len() as i64, Err(_) => -1 } }
 fn __file_mtime(p: &str) -> i64 {
     match std::fs::metadata(p).and_then(|m| m.modified()) {
@@ -151,43 +172,136 @@ fn __file_mtime(p: &str) -> i64 {
     }
 }
 fn __is_dir(p: &str) -> bool { std::path::Path::new(p).is_dir() }
-fn __proc_run(prog: &str, args: &Vec<String>, stdin_text: &str) -> __Val {
-    use std::io::Write;
-    let mut cmd = std::process::Command::new(prog);
-    for a in args.iter() {
-        cmd.arg(a);
+fn __localtime_utc(secs: i64) -> Vec<(String, i64)> {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    vec![("year".to_string(), year), ("month".to_string(), m), ("day".to_string(), d),
+         ("hour".to_string(), rem / 3600), ("minute".to_string(), (rem % 3600) / 60),
+         ("second".to_string(), rem % 60), ("wday".to_string(), (days + 4).rem_euclid(7))]
+}
+#[cfg(windows)]
+fn __localtime_fields(secs: i64) -> Vec<(String, i64)> {
+    #[repr(C)] struct FileTime { low: u32, high: u32 }
+    #[repr(C)] struct SysTime { year: u16, month: u16, wday: u16, day: u16, hour: u16, minute: u16, second: u16, ms: u16 }
+    extern "system" {
+        fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SysTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(tz: *const core::ffi::c_void, utc: *const SysTime, local: *mut SysTime) -> i32;
     }
-    let spawned = cmd
-        .stdin(std::process::Stdio::piped())
+    let ticks: u128 = ((secs as i128) + 11_644_473_600i128).max(0) as u128 * 10_000_000u128;
+    let ft = FileTime { low: (ticks & 0xffff_ffff) as u32, high: ((ticks >> 32) & 0xffff_ffff) as u32 };
+    let mut utc = SysTime { year: 1601, month: 1, wday: 0, day: 1, hour: 0, minute: 0, second: 0, ms: 0 };
+    let mut local = SysTime { year: 1601, month: 1, wday: 0, day: 1, hour: 0, minute: 0, second: 0, ms: 0 };
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 { return __localtime_utc(secs); }
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 { return __localtime_utc(secs); }
+    }
+    vec![("year".to_string(), local.year as i64), ("month".to_string(), local.month as i64),
+         ("day".to_string(), local.day as i64), ("hour".to_string(), local.hour as i64),
+         ("minute".to_string(), local.minute as i64), ("second".to_string(), local.second as i64),
+         ("wday".to_string(), local.wday as i64)]
+}
+#[cfg(not(windows))]
+fn __localtime_fields(secs: i64) -> Vec<(String, i64)> { __localtime_utc(secs) }
+fn __localtime(secs: i64) -> __Val {
+    let mut m = __Map::<__Val>::new();
+    for (k, v) in __localtime_fields(secs) { m.insert(k, __Val::I(v)); }
+    __Val::M(m)
+}
+fn __hash_hex(algo: &str, text: &str) -> String { hash_hex(algo, text.as_bytes()) }
+fn __hash_bytes_hex(algo: &str, bytes: &Vec<i64>) -> String {
+    let b: Vec<u8> = bytes.iter().map(|x| (*x & 0xff) as u8).collect();
+    hash_hex(algo, &b)
+}
+fn __proc_map(exit: i64, stdout: String, stderr: Option<String>, timedout: bool) -> __Val {
+    let mut m = __Map::<__Val>::new();
+    m.insert("exit".to_string(), __Val::I(exit));
+    m.insert("stdout".to_string(), __Val::S(stdout));
+    if let Some(e) = stderr { m.insert("stderr".to_string(), __Val::S(e)); }
+    if timedout { m.insert("timedout".to_string(), __Val::B(true)); }
+    __Val::M(m)
+}
+// proc_run(prog, args, stdin[, opts]) — opts: {hide, stderr, timeout_ms}(与宿主同语义)
+fn __proc_run(prog: &str, args: &Vec<String>, stdin_text: &str, opts: __Val) -> __Val {
+    use std::io::{Read, Write};
+    let (mut hide, mut cap_err, mut tmo) = (false, false, 0i64);
+    if let __Val::M(m) = &opts {
+        if let Some(__Val::B(b)) = m.get("hide") { hide = *b; }
+        if let Some(__Val::B(b)) = m.get("stderr") { cap_err = *b; }
+        if let Some(__Val::I(n)) = m.get("timeout_ms") { if *n > 0 { tmo = *n; } }
+    }
+    let mut cmd = std::process::Command::new(prog);
+    for a in args.iter() { cmd.arg(a); }
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let mut child = match spawned {
+        .stderr(if cap_err { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+    #[cfg(windows)]
+    if hide {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = hide;
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => {
-            let mut m = __Map::<__Val>::new();
-            m.insert("exit".to_string(), __Val::I(-127));
-            m.insert("stdout".to_string(), __Val::S(format!("[proc_run error: {}]", e)));
-            return __Val::M(m);
+        Err(e) => return __proc_map(-127, format!("[proc_run error: {}]", e), None, false),
+    };
+    let child_pid = child.id();
+    if let Some(mut sin) = child.stdin.take() { let _ = sin.write_all(stdin_text.as_bytes()); }
+    let mut out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(p) = out_pipe.as_mut() { let _ = p.read_to_end(&mut b); }
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(mut p) = err_pipe { let _ = p.read_to_end(&mut b); }
+        b
+    });
+    let mut timedout = false;
+    let status = if tmo <= 0 {
+        child.wait().ok()
+    } else {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(tmo as u64);
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        timedout = true;
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                        }
+                        let _ = child.kill();
+                        break child.wait().ok();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return __proc_map(-126, format!("[proc_run wait error: {}]", e), None, false),
+            }
         }
     };
-    if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(stdin_text.as_bytes());
-    }
-    match child.wait_with_output() {
-        Ok(out) => {
-            let mut m = __Map::<__Val>::new();
-            m.insert("exit".to_string(), __Val::I(out.status.code().unwrap_or(-1) as i64));
-            m.insert("stdout".to_string(), __Val::S(String::from_utf8_lossy(&out.stdout).to_string()));
-            __Val::M(m)
-        }
-        Err(e) => {
-            let mut m = __Map::<__Val>::new();
-            m.insert("exit".to_string(), __Val::I(-126));
-            m.insert("stdout".to_string(), __Val::S(format!("[proc_run wait error: {}]", e)));
-            __Val::M(m)
-        }
-    }
+    let out_b = t_out.join().unwrap_or_default();
+    let err_b = t_err.join().unwrap_or_default();
+    let code = if timedout { -124 } else { status.and_then(|s| s.code()).map(|c| c as i64).unwrap_or(-1) };
+    let stderr = if cap_err { Some(String::from_utf8_lossy(&err_b).to_string()) } else { None };
+    __proc_map(code, String::from_utf8_lossy(&out_b).to_string(), stderr, timedout)
 }
 fn __b64_encode_bytes(v: &Vec<i64>) -> String {
     let bytes: Vec<u8> = v.iter().map(|x| *x as u8).collect();
@@ -1919,6 +2033,8 @@ impl Emitter {
         self.collect(p);
         // 全局类型须先入表(预分析里的 infer 会查全局), 再做全体函数预分析
         let mut out = String::from(PRELUDE);
+        // 哈希算法与宿主共用同一份源码(include_str!), 两路实现逐字节一致
+        out.push_str(HASH_PRELUDE);
         out.push_str("\n// ---- 用户代码 ----\n");
         for item in &p.items {
             match item {
@@ -2310,6 +2426,14 @@ impl Emitter {
             self.bind_params(f);
             let mut ctx = WalkCtx { map_new: Vec::new(), sets: Vec::new(), ors: Vec::new(), first_val_ret: None };
             self.walk_block(&f.body, &mut ctx);
+            // 宿主语义: 无 return 时函数返回块尾值。未声明返回型的函数也应把非 Unit 尾值算作返回型,
+            // 否则 main 的尾值宿主会打印、D16 却丢弃(宿主/D16 输出分叉)。
+            if ctx.first_val_ret.is_none() {
+                let tail_ty = self.infer(&Expr::Block(Box::new(f.body.clone())));
+                if !matches!(tail_ty, RTy::Unit | RTy::Unknown) {
+                    ctx.first_val_ret = Some(tail_ty);
+                }
+            }
             let mut next = facts.dyn_maps.clone();
             let mut added = false;
             for id in &ctx.map_new {
@@ -3024,6 +3148,10 @@ impl Emitter {
                     if n == "file_rename_noreplace" { return RTy::Bool; }
                     if n == "file_rename" || n == "dir_create" || n == "file_delete" || n == "is_dir" { return RTy::Bool; }
                     if n == "file_size" || n == "file_mtime" { return RTy::I64; }
+                    if n == "file_ctime" || n == "file_atime" || n == "file_attr_bits" { return RTy::I64; }
+                    if n == "hash_hex" || n == "hash_bytes_hex" { return RTy::Str; }
+                    if n == "localtime" { return RTy::Named("__Val".into()); }
+                    if n == "is_symlink" { return RTy::Bool; }
                     if n == "proc_run" { return RTy::Named("__Val".into()); }
                     if n == "read_line" { return RTy::Str; }
                     if n == "now" || n == "now_ms" { return RTy::I64; }
@@ -4268,6 +4396,36 @@ impl Emitter {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__file_mtime(&{})", p);
                     }
+                    "localtime" => {
+                        let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_else(|| "0i64".into());
+                        return format!("__localtime({})", a0);
+                    }
+                    "hash_hex" => {
+                        let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let a1 = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__hash_hex(&{}, &{})", a0, a1);
+                    }
+                    "hash_bytes_hex" => {
+                        let a0 = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        let a1 = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__hash_bytes_hex(&{}, &{})", a0, a1);
+                    }
+                    "file_ctime" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__file_ctime(&{})", p);
+                    }
+                    "file_atime" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__file_atime(&{})", p);
+                    }
+                    "is_symlink" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__is_symlink(&{})", p);
+                    }
+                    "file_attr_bits" => {
+                        let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
+                        return format!("__file_attr_bits(&{})", p);
+                    }
                     "is_dir" => {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         return format!("__is_dir(&{})", p);
@@ -4276,7 +4434,15 @@ impl Emitter {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
                         let a1 = args.get(1).map(|a| self.expr(&a.expr)).unwrap_or_default();
                         let a2 = args.get(2).map(|a| self.expr(&a.expr)).unwrap_or_default();
-                        return format!("__proc_run(&{}, &{}, &{})", p, a1, a2);
+                        // 可选第 4 参: 选项 Map(hide / stderr / timeout_ms)
+                        let o = match args.get(3) {
+                            Some(a) => {
+                                let t = self.infer(&a.expr);
+                                Self::coerce_dyn(&a.expr, self.expr(&a.expr), &t, &RTy::Named("__Val".into()))
+                            }
+                            None => "__Val::N".to_string(),
+                        };
+                        return format!("__proc_run(&{}, &{}, &{}, {})", p, a1, a2, o);
                     }
                     "read_bytes" => {
                         let p = args.first().map(|a| self.expr(&a.expr)).unwrap_or_default();
@@ -5070,6 +5236,9 @@ fn binop_str(op: &BinOp) -> &'static str {
         BinOp::Range => "..", 
     }
 }
+
+/// 哈希(宿主与生成代码同一份源码; 见 hash_prelude.rs 头注释)
+const HASH_PRELUDE: &str = include_str!("hash_prelude.rs");
 
 /// 发射入口(无门禁上下文: 单元测试 / 库调用)—— 自行 resolve 取词法事实
 pub fn emit_program(p: &Program) -> String {

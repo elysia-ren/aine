@@ -1,0 +1,25 @@
+// procview —— proc_run 选项(hide / 捕获 stderr)与结果键
+// timeout 不入语料(依赖调度时序); 此处只钉确定性部分。
+fn run(args: Vec<String>, o: Map) -> Map {
+    return proc_run("cmd", args, "", o)
+}
+
+fn main() {
+    var a: Vec<String> = ["/c", "echo", "hello"]
+    let base = run(a, Map.new())
+    print(f"exit={base.get("exit").unwrap_or(-1)}")
+    print(f"out={base.get("stdout").unwrap_or("?")}")
+    print(f"has_err={base.contains("stderr")}")
+    var o = Map.new()
+    o.set("stderr", true)
+    let cap = run(a, o)
+    print(f"cap_has_err={cap.contains("stderr")}")
+    var o2 = Map.new()
+    o2.set("hide", true)
+    o2.set("stderr", true)
+    let hid = run(a, o2)
+    print(f"hide_ok={hid.get("exit").unwrap_or(-1)}")
+    var bad: Vec<String> = []
+    let miss = proc_run("no_such_prog_xyz", bad, "")
+    print(f"miss_exit={miss.get("exit").unwrap_or(0)}")
+}

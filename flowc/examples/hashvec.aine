@@ -1,0 +1,20 @@
+// hashvec —— 内容哈希内建(md5 / sha1 / sha256), 与宿主逐字节一致
+// 语料用固定输入, 期望值同时被 Python hashlib 交叉验证过。
+fn main() {
+    print(f"md5_empty={hash_hex("md5", "")}")
+    print(f"sha1_empty={hash_hex("sha1", "")}")
+    print(f"sha256_empty={hash_hex("sha256", "")}")
+    print(f"md5_abc={hash_hex("md5", "abc")}")
+    print(f"sha1_abc={hash_hex("sha1", "abc")}")
+    print(f"sha256_abc={hash_hex("sha256", "abc")}")
+    print(f"unknown_len={hash_hex("nosuch", "abc").len()}")
+    // 字节通道: "abc" 的 ASCII 码
+    var b: Vec<i64> = [97, 98, 99]
+    print(f"bytes_md5={hash_bytes_hex("md5", b)}")
+    // 文件内容哈希: 先读字节再算
+    let p = "_hashvec_tmp.txt"
+    write_file(p, "abc")
+    let all = read_bytes(p, 64)
+    print(f"file_sha256={hash_bytes_hex("sha256", all)}")
+    print(f"delete={file_delete(p)}")
+}
