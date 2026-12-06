@@ -20,12 +20,34 @@ struct EvOut {
     vt: Vec<String>
 }
 
-fn rs_ty(t: String) -> String {
+fn is_scalar_name(s: String) -> bool {
+    if s == "i32" || s == "i64" || s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "usize" {
+        return true
+    }
+    return false
+}
+
+fn starts_with_s(s: String, p: String) -> bool {
+    if s.len() < p.len() {
+        return false
+    }
+    return s[0..p.len()] == p
+}
+
+fn ends_with_s(s: String, p: String) -> bool {
+    if s.len() < p.len() {
+        return false
+    }
+    return s[s.len() - p.len()..s.len()] == p
+}
+
+// Aine 类型文本 → 规范型(i64/f64/bool/String/Vec<T>/Map<V>/Opt<T>/Res<T>/Fn/用户类型)
+fn norm(t: String) -> String {
     let s = t.trim()
     if s == "" {
         return "i64"
     }
-    if s == "i32" || s == "i64" || s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "usize" {
+    if is_scalar_name(s) {
         return "i64"
     }
     if s == "f32" || s == "f64" {
@@ -34,10 +56,48 @@ fn rs_ty(t: String) -> String {
     if s == "bool" {
         return "bool"
     }
-    if s == "String" || s == "char" {
+    if s == "char" || s == "String" {
         return "String"
     }
-    return "String"
+    if starts_with_s(s, "Vec<") && ends_with_s(s, ">") {
+        return "Vec<" + norm(first_type_arg(s)) + ">"
+    }
+    if starts_with_s(s, "Map<") && ends_with_s(s, ">") {
+        return "Map<" + norm(second_type_arg(s)) + ">"
+    }
+    if starts_with_s(s, "Option<") && ends_with_s(s, ">") {
+        return "Opt<" + norm(first_type_arg(s)) + ">"
+    }
+    if starts_with_s(s, "Result<") && ends_with_s(s, ">") {
+        return "Res<" + norm(first_type_arg(s)) + ">"
+    }
+    if starts_with_s(s, "fn(") {
+        return "Fn"
+    }
+    return s
+}
+
+fn rust_ty(t: String) -> String {
+    let s = norm(t)
+    if s == "i64" || s == "f64" || s == "bool" || s == "String" || s == "()" {
+        return s
+    }
+    if starts_with_s(s, "Vec<") {
+        return "Vec<" + rust_ty(first_type_arg(s)) + ">"
+    }
+    if starts_with_s(s, "Map<") {
+        return "__Map<" + rust_ty(first_type_arg(s)) + ">"
+    }
+    if starts_with_s(s, "Opt<") {
+        return "Option<" + rust_ty(first_type_arg(s)) + ">"
+    }
+    if starts_with_s(s, "Res<") {
+        return "Result<" + rust_ty(first_type_arg(s)) + ", String>"
+    }
+    if s == "Fn" {
+        return "i64"
+    }
+    return esc(s)
 }
 
 fn rs_keywords() -> Vec<String> {
@@ -207,9 +267,55 @@ fn infer(e: Expr, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
                     }
                     return "i64"
                 }
+                EField(b, m) {
+                    match b {
+                        EIdent(bn3) {
+                            if bn3 == "Map" && m == "new" {
+                                return "Map<i64>"
+                            }
+                        }
+                        _ {}
+                    }
+                    return method_ty(b, m, vn, vt, sigs)
+                }
                 _ { return "i64" }
             }
         }
+        EField(b, f2) {
+            let bt = infer(b, vn, vt, sigs)
+            if f2 == "len" {
+                return "i64"
+            }
+            return ""
+        }
+        EIndex(b, _i) {
+            let bt = infer(b, vn, vt, sigs)
+            if bt == "String" {
+                return "String"
+            }
+            if starts_with_s(bt, "Vec<") || starts_with_s(bt, "Map<") {
+                return first_type_arg(bt)
+            }
+            return "i64"
+        }
+        EVec(items) {
+            if items.len() == 0 {
+                return "Vec<i64>"
+            }
+            return "Vec<" + infer(items[0], vn, vt, sigs) + ">"
+        }
+        EStruct(name, _f) { return name }
+        EIf(_c, t, e2) {
+            let tt = block_ty(t, vn, vt, sigs)
+            if e2.len() > 0 {
+                let et = block_ty(e2, vn, vt, sigs)
+                if tt == "()" {
+                    return et
+                }
+            }
+            return tt
+        }
+        EBlock(stmts) { return block_ty(stmts, vn, vt, sigs) }
         _ { return "i64" }
     }
 }
@@ -303,6 +409,17 @@ fn ev_t(e: Expr, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs, t: String) -> S
         }
         ECall(callee, args) {
             match callee {
+                EField(bb, mm) {
+                    match bb {
+                        EIdent(bn2) {
+                            if bn2 == "Map" && mm == "new" {
+                                return "__Map::new()"
+                            }
+                        }
+                        _ {}
+                    }
+                    return method_ev(bb, mm, args, vn, vt, sigs)
+                }
                 EIdent(fname) {
                     if fname == "print" {
                         if args.len() > 0 {
@@ -324,6 +441,45 @@ fn ev_t(e: Expr, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs, t: String) -> S
                     return f"(({}))"
                 }
             }
+        }
+        EField(bb, ff) {
+            if ff == "len" {
+                return method_ev(bb, "len", [], vn, vt, sigs)
+            }
+            return ev(bb, vn, vt, sigs) + "." + esc(ff) + ".clone()"
+        }
+        EIndex(bb, idx) {
+            let bt = infer(bb, vn, vt, sigs)
+            match idx {
+                ERange(a, z) {
+                    let as2 = ev(a, vn, vt, sigs)
+                    let zs = ev(z, vn, vt, sigs)
+                    let bs = ev(bb, vn, vt, sigs)
+                    if bt == "String" {
+                        return f"__substr(&{bs}, {as2}, {zs})"
+                    }
+                    return f"__vslice(&{bs}, {as2}, {zs})"
+                }
+                _ {
+                    let is = ev(idx, vn, vt, sigs)
+                    let bs = ev(bb, vn, vt, sigs)
+                    if bt == "String" {
+                        return f"__char_at(&{bs}, {is})"
+                    }
+                    let elem = first_type_arg(bt)
+                    if needs_clone(elem) {
+                        return f"{bs}[({is}) as usize].clone()"
+                    }
+                    return f"{bs}[({is}) as usize]"
+                }
+            }
+        }
+        EStruct(name, fields) {
+            var parts: Vec<String> = []
+            for f in fields {
+                parts.push(esc(f.name) + ": " + ev(f.value, vn, vt, sigs))
+            }
+            return esc(name) + " { " + join(parts, ", ") + " }"
         }
         EVec(items) {
             var as: Vec<String> = []
@@ -417,13 +573,179 @@ fn fstr_arg(src: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> Stri
 
 // ---- 语句 ----
 
+fn block_ty(stmts: Vec<Stmt>, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
+    if stmts.len() == 0 {
+        return "()"
+    }
+    let last = stmts[stmts.len() - 1]
+    match last {
+        SExpr(e) { return infer(e, vn, vt, sigs) }
+        _ { return "()" }
+    }
+}
+
+fn method_ty(b: Expr, m: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
+    let bt = norm(infer(b, vn, vt, sigs))
+    if m == "len" || m == "to_i32" || m == "to_i64" || m == "codepoint_at" || m == "sum" {
+        return "i64"
+    }
+    if m == "to_f64" {
+        return "f64"
+    }
+    if m == "trim" || m == "replace" || m == "join" {
+        return "String"
+    }
+    if m == "split" {
+        return "Vec<String>"
+    }
+    if m == "contains" || m == "starts_with" || m == "ends_with" {
+        return "bool"
+    }
+    if m == "keys" {
+        return "Vec<String>"
+    }
+    if m == "values" && starts_with_s(bt, "Map<") {
+        return "Vec<" + first_type_arg(bt) + ">"
+    }
+    if m == "get" || m == "remove" || m == "pop" {
+        if starts_with_s(bt, "Map<") || starts_with_s(bt, "Vec<") {
+            return "Opt<" + first_type_arg(bt) + ">"
+        }
+    }
+    if m == "unwrap_or" || m == "unwrap" {
+        if starts_with_s(bt, "Opt<") || starts_with_s(bt, "Res<") {
+            return first_type_arg(bt)
+        }
+    }
+    if m == "iter" || m == "cloned" {
+        return bt
+    }
+    return "()"
+}
+
+fn method_ev(b: Expr, m: String, args: Vec<Expr>, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs) -> String {
+    let bt = norm(infer(b, vn, vt, sigs))
+    let bs = ev(b, vn, vt, sigs)
+    var a0 = ""
+    if args.len() > 0 {
+        a0 = ev(args[0], vn, vt, sigs)
+    }
+    var a1 = ""
+    if args.len() > 1 {
+        a1 = ev(args[1], vn, vt, sigs)
+    }
+    if bt == "String" {
+        if m == "len" {
+            return f"__len_s(&{bs})"
+        }
+        if m == "trim" {
+            return f"{bs}.trim().to_string()"
+        }
+        if m == "split" {
+            return f"{bs}.split(&({a0})).map(String::from).collect::<Vec<String>>()"
+        }
+        if m == "replace" {
+            return f"{bs}.replace(&({a0}), &({a1}))"
+        }
+        if m == "contains" {
+            return f"{bs}.contains(&({a0}))"
+        }
+        if m == "starts_with" {
+            return f"{bs}.starts_with(&({a0}))"
+        }
+        if m == "ends_with" {
+            return f"{bs}.ends_with(&({a0}))"
+        }
+        if m == "to_i32" || m == "to_i64" {
+            return f"__to_i64(&{bs})"
+        }
+        if m == "to_f64" {
+            return f"__to_f64(&{bs})"
+        }
+        if m == "codepoint_at" {
+            return f"__codepoint_at(&{bs}, {a0})"
+        }
+    }
+    if starts_with_s(bt, "Vec<") {
+        let elem = first_type_arg(bt)
+        if m == "len" {
+            return f"(({bs}).len() as i64)"
+        }
+        if m == "push" {
+            return f"__push(&mut {bs}, {a0})"
+        }
+        if m == "pop" {
+            return f"__pop(&mut {bs})"
+        }
+        if m == "get" {
+            return f"{bs}.get(({a0}) as usize).cloned()"
+        }
+        if m == "contains" {
+            return f"{bs}.contains(&({a0}))"
+        }
+        if m == "sort" {
+            return f"__vsort(&mut {bs})"
+        }
+        if m == "join" {
+            return f"{bs}.join(&({a0}))"
+        }
+        if m == "iter" {
+            return f"{bs}.iter().cloned()"
+        }
+        if m == "sum" {
+            if elem == "f64" {
+                return f"{bs}.iter().sum::<f64>()"
+            }
+            return f"{bs}.iter().sum::<i64>()"
+        }
+    }
+    if starts_with_s(bt, "Map<") {
+        if m == "len" {
+            return f"{bs}.len()"
+        }
+        if m == "set" {
+            return f"{bs}.insert({a0}, {a1})"
+        }
+        if m == "get" {
+            return f"{bs}.get(&({a0}))"
+        }
+        if m == "keys" {
+            return f"{bs}.keys()"
+        }
+        if m == "values" {
+            return f"{bs}.values()"
+        }
+        if m == "contains" {
+            return f"{bs}.contains(&({a0}))"
+        }
+        if m == "remove" {
+            return f"{bs}.remove(&({a0}))"
+        }
+    }
+    if starts_with_s(bt, "Opt<") || starts_with_s(bt, "Res<") {
+        if m == "unwrap_or" {
+            return f"{bs}.unwrap_or({a0})"
+        }
+        if m == "unwrap" {
+            return f"{bs}.unwrap()"
+        }
+        if m == "is_some" {
+            return f"{bs}.is_some()"
+        }
+        if m == "is_ok" {
+            return f"{bs}.is_ok()"
+        }
+    }
+    return bs + "." + esc(m) + "(" + a0 + ")"
+}
+
 fn stmt(s: Stmt, pad: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs, tail: bool) -> EvOut {
     match s {
         SLet(name, is_mut, ty_opt, init) {
             var t = ""
             match ty_opt {
-                Some(ts) { t = rs_ty(ts) }
-                None { t = rs_ty(infer(init, vn, vt, sigs)) }
+                Some(ts) { t = norm(ts) }
+                None { t = norm(infer(init, vn, vt, sigs)) }
             }
             var init2 = init
             var noinit = false
@@ -444,7 +766,7 @@ fn stmt(s: Stmt, pad: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs, ta
             if is_mut {
                 kw = "let mut"
             }
-            var code = f"{pad}{kw} {esc(name)}: {t} = {rhs};"
+            var code = f"{pad}{kw} {esc(name)}: {rust_ty(t)} = {rhs};"
             var vn2 = vn
             var vt2 = vt
             vn2.push(name)
@@ -544,15 +866,15 @@ fn stmt(s: Stmt, pad: String, vn: Vec<String>, vt: Vec<String>, sigs: FnSigs, ta
             }
             var call = ""
             let base = f"{esc(name)}, {rs}"
-            if op == "+" {
+            if op == "+=" || op == "+" {
                 call = f"__add({base})"
-            } else if op == "-" {
+            } else if op == "-=" || op == "-" {
                 call = f"__sub({base})"
-            } else if op == "*" {
+            } else if op == "*=" || op == "*" {
                 call = f"__mul({base})"
-            } else if op == "/" {
+            } else if op == "/=" || op == "/" {
                 call = f"__div({base})"
-            } else if op == "%" {
+            } else if op == "%=" || op == "%" {
                 call = f"__rem({base})"
             } else {
                 call = f"{esc(name)} {op} {rs}"
@@ -651,6 +973,42 @@ fn fn_body(body: Vec<Stmt>, pad: String, vn: Vec<String>, vt: Vec<String>, sigs:
     return EvOut { code: code  vn: ho.vn  vt: ho.vt }
 }
 
+fn emit_struct_decl(s: Stmt) -> String {
+    match s {
+        SStruct(name, fields) {
+            var body = ""
+            for f in fields {
+                body = body + "    " + esc(f.name) + ": " + rust_ty(f.ty) + ",\n"
+            }
+            var out = "#[derive(Clone, PartialEq, Debug)]\nstruct " + esc(name) + " {\n" + body + "}\n"
+            out = out + "impl Default for " + esc(name) + " {\n    fn default() -> Self {\n        " + esc(name) + " {\n"
+            for f in fields {
+                out = out + "            " + esc(f.name) + ": Default::default(),\n"
+            }
+            out = out + "        }\n    }\n}\n"
+            var disp = ""
+            var k = 0
+            for f in fields {
+                if k > 0 {
+                    disp = disp + ", "
+                }
+                disp = disp + esc(f.name) + ": {}"
+                k += 1
+            }
+            out = out + "impl __Disp for " + esc(name) + " {\n    fn __disp(&self) -> String {\n"
+            out = out + "        format!(\"" + esc(name) + " {{ " + disp + " }}\""
+            for f in fields {
+                out = out + ", self." + esc(f.name) + ".__disp()"
+            }
+            out = out + ")\n    }\n}\n\n"
+            return out
+        }
+        _ {
+            return ""
+        }
+    }
+}
+
 fn emit_fn(s: Stmt, sigs: FnSigs) -> String {
     match s {
         SDef(name, params, ret_opt, body) {
@@ -659,15 +1017,15 @@ fn emit_fn(s: Stmt, sigs: FnSigs) -> String {
             var vn: Vec<String> = []
             var vt: Vec<String> = []
             for p in params {
-                ps.push("mut " + esc(p.name) + ": " + rs_ty(p.ty))
+                ps.push("mut " + esc(p.name) + ": " + rust_ty(p.ty))
                 vn.push(p.name)
-                vt.push(rs_ty(p.ty))
+                vt.push(norm(p.ty))
             }
             var ret = ""
             var has_ret = false
             match ret_opt {
                 Some(rt) {
-                    ret = " -> " + rs_ty(rt)
+                    ret = " -> " + rust_ty(rt)
                     has_ret = true
                 }
                 None {}
@@ -723,6 +1081,53 @@ fn rs_prelude() -> String {
     o = o + "impl __Disp for String { fn __disp(&self) -> String { self.clone() } }\n"
     o = o + "impl<T: __Disp> __Disp for Vec<T> { fn __disp(&self) -> String {\n"
     o = o + "    format!(\"[{}]\", self.iter().map(|x| x.__disp()).collect::<Vec<_>>().join(\", \"))\n} }\n"
+    o = o + "impl<T: __Disp> __Disp for Option<T> { fn __disp(&self) -> String {\n"
+    o = o + "    match self { Some(v) => format!(\"Some({})\", v.__disp()), None => \"None\".to_string() }\n} }\n"
+    o = o + "impl<T: __Disp, E: __Disp> __Disp for Result<T, E> { fn __disp(&self) -> String {\n"
+    o = o + "    match self { Ok(v) => format!(\"Ok({})\", v.__disp()), Err(e) => format!(\"Err({})\", e.__disp()) }\n} }\n"
+    o = o + "#[derive(Clone, PartialEq, Debug)]\nstruct __Map<V> { keys: Vec<String>, vals: Vec<V> }\n"
+    o = o + "impl<V: Clone> Default for __Map<V> { fn default() -> Self { __Map { keys: Vec::new(), vals: Vec::new() } } }\n"
+    o = o + "impl<V: Clone> __Map<V> {\n"
+    o = o + "    fn new() -> Self { __Map { keys: Vec::new(), vals: Vec::new() } }\n"
+    o = o + "    fn insert(&mut self, k: String, v: V) {\n"
+    o = o + "        let mut i = 0;\n"
+    o = o + "        while i < self.keys.len() { if self.keys[i] == k { self.vals[i] = v; return; } i += 1; }\n"
+    o = o + "        self.keys.push(k); self.vals.push(v);\n    }\n"
+    o = o + "    fn get(&self, k: &String) -> Option<V> {\n"
+    o = o + "        let mut i = 0;\n"
+    o = o + "        while i < self.keys.len() { if &self.keys[i] == k { return Some(self.vals[i].clone()); } i += 1; }\n"
+    o = o + "        None\n    }\n"
+    o = o + "    fn len(&self) -> i64 { self.keys.len() as i64 }\n"
+    o = o + "    fn keys(&self) -> Vec<String> { self.keys.clone() }\n"
+    o = o + "    fn values(&self) -> Vec<V> { self.vals.clone() }\n"
+    o = o + "    fn contains(&self, k: &String) -> bool { self.get(k).is_some() }\n"
+    o = o + "    fn remove(&mut self, k: &String) -> Option<V> {\n"
+    o = o + "        let mut i = 0;\n"
+    o = o + "        while i < self.keys.len() { if &self.keys[i] == k { self.keys.remove(i); return Some(self.vals.remove(i)); } i += 1; }\n"
+    o = o + "        None\n    }\n"
+    o = o + "}\n"
+    o = o + "impl<V: __Disp> __Disp for __Map<V> { fn __disp(&self) -> String {\n"
+    o = o + "    let mut parts: Vec<String> = Vec::new();\n"
+    o = o + "    let mut i = 0;\n"
+    o = o + "    while i < self.keys.len() { parts.push(format!(\"{}: {}\", self.keys[i], self.vals[i].__disp())); i += 1; }\n"
+    o = o + "    format!(\"{{ {} }}\", parts.join(\", \"))\n} }\n"
+    o = o + "fn __len_s(s: &String) -> i64 { s.chars().count() as i64 }\n"
+    o = o + "fn __char_at(s: &String, i: i64) -> String {\n"
+    o = o + "    s.chars().nth(i as usize).map(|c| c.to_string()).unwrap_or_default()\n}\n"
+    o = o + "fn __substr(s: &String, a: i64, b: i64) -> String {\n"
+    o = o + "    let cs: Vec<char> = s.chars().collect();\n"
+    o = o + "    let n = cs.len() as i64;\n"
+    o = o + "    let st = a.max(0).min(n); let en = b.max(0).min(n);\n"
+    o = o + "    if st >= en { String::new() } else { cs[st as usize..en as usize].iter().collect() }\n}\n"
+    o = o + "fn __to_i64(s: &String) -> i64 { s.trim().parse::<i64>().unwrap_or(0) }\n"
+    o = o + "fn __to_f64(s: &String) -> f64 { s.trim().parse::<f64>().unwrap_or(0.0) }\n"
+    o = o + "fn __codepoint_at(s: &String, i: i64) -> i64 { s.chars().nth(i as usize).map(|c| c as i64).unwrap_or(-1) }\n"
+    o = o + "fn __push<T: Clone>(v: &mut Vec<T>, x: T) { v.push(x); }\n"
+    o = o + "fn __pop<T: Clone>(v: &mut Vec<T>) -> Option<T> { v.pop() }\n"
+    o = o + "fn __vslice<T: Clone>(v: &Vec<T>, a: i64, b: i64) -> Vec<T> {\n"
+    o = o + "    let n = v.len() as i64; let st = a.max(0).min(n); let en = b.max(0).min(n);\n"
+    o = o + "    if st >= en { Vec::new() } else { v[st as usize..en as usize].to_vec() }\n}\n"
+    o = o + "fn __vsort<T: __Disp>(v: &mut Vec<T>) { v.sort_by(|a, b| a.__disp().cmp(&b.__disp())); }\n"
     o = o + "fn __read_file(p: &str) -> String { std::fs::read_to_string(p).unwrap_or_default() }\n"
     o = o + "fn __cli_args() -> Vec<String> { std::env::args().skip(1).collect() }\n"
     return o
@@ -737,11 +1142,11 @@ fn rust_program(program: Vec<Stmt>) -> String {
             SDef(name, params, ret_opt, _body) {
                 var pts: Vec<String> = []
                 for p in params {
-                    pts.push(rs_ty(p.ty))
+                    pts.push(rust_ty(p.ty))
                 }
                 var rt = "()"
                 match ret_opt {
-                    Some(r) { rt = rs_ty(r) }
+                    Some(r) { rt = rust_ty(r) }
                     None {}
                 }
                 names.push(name)
@@ -753,6 +1158,10 @@ fn rust_program(program: Vec<Stmt>) -> String {
     }
     let sigs = FnSigs { names: names  rets: rets  ptypes: ptypes }
     var out = rs_prelude()
+    out = out + "\n// ---- 用户类型 ----\n"
+    for s2 in program {
+        out = out + emit_struct_decl(s2)
+    }
     out = out + "\n// ---- 用户代码 ----\n"
     for s in program {
         out = out + emit_fn(s, sigs)

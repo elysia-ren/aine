@@ -29,7 +29,7 @@ cargo build --release          # 构建宿主
 ```bash
 cargo test --release                       # 190 项(含负向集 + 发射冒烟)
 python conformance/rust_diff.py            # 差分:宿主 vs D16 字节一致(当前 80 过 / 0 败)
-python conformance/selfhost_diff.py        # 自举 Rust 后端(M6): 行为等价(当前 2 过 / 0 败)
+python conformance/selfhost_diff.py        # 自举 Rust 后端(M6): 行为等价(当前 7 过 / 0 败)
 ```
 
 ## 目录地图

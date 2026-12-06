@@ -22,6 +22,11 @@ AINE = './target/release/aine.exe'
 WHITELIST = [
     'hello.aine',
     'fib.aine',
+    'strings.aine',
+    'mapt.aine',
+    'looptest.aine',
+    'looptest2.aine',
+    'records.aine',
 ]
 
 

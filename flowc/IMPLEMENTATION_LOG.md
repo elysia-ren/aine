@@ -2099,3 +2099,21 @@ W56(fixpoint 崩溃)一直登记为"段错误原因未明"。这轮从 S0 复现
 
 ### 门禁
 `cargo test --release` **190** · `rust_diff` **80 过 / 0 败**
+
+## M6-A2:自举 Rust 后端扩到基础子集(7 例行为等价) — 完成 ✅(2026-12-06)
+
+在 A1(hello/fib)之上补齐基础子集,全部经 `conformance/selfhost_diff.py` 验证。
+
+### 新增能力
+- **类型层**:`norm`/`rust_ty` 两级(规范型 vs Rust 型);泛型参数用 artype 的 `first_type_arg`/`second_type_arg` 拆解(`Map<String,i32>` → `__Map<i64>` 等)。**教训**:变量表必须存*规范型*,只有声明位才用 `rust_ty` —— 混用会让方法分派认不出 `Map<`/`Vec<`(mapt 首曝)。
+- **struct**:声明 + `#[derive]` + `impl Default` + `__Disp`(镜像宿主 `N { f: v }`)+ 字面量 + 字段读(补 clone)。
+- **Vec/Map/String 方法面**:见 05-补遗 SD-23 A2 段;`Map.new()` 特判为 `__Map::new()`;`__Map` 为插入序实现(与宿主一致)。
+- **Option/Result**:`__Disp`(`Some(x)`/`None`/`Ok(x)`/`Err(e)`)、`unwrap_or`/`unwrap`/`is_some`/`is_ok`。
+- **索引/切片**:字符串走 `__char_at`/`__substr`(字符语义);Vec 走 `[i as usize]` + 元素 clone;`v[a..b]` 走 `__vslice`。
+- **复合赋值**:解析器给的是 `+=`/`-=` 形态,不是裸 `+` —— 直接按裸算符匹配会发出 `i = i += 1`(looptest 首曝)。
+
+### 门禁
+自举差分 **7/0**(+strings/mapt/looptest/looptest2/records);cargo 190;Rust 后端差分 80/0 不变。
+
+### 登记(归 M6-B)
+闭包(`closuretest` 需要 desugar 后的函数值调用与 `iter().map().sum()`)、`enum`/`match`、`@global`、动态容器 `__Val`、`?` 传播。
